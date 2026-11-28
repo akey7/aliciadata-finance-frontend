@@ -53,11 +53,11 @@ This section compares an optimized portfolio, the **maximum Sharpe ratio portfol
 
 ### Historical Performance Back Test
 
-![The Historical Performance Back Test heading with its date range of about a year. On the left, the blue Max Sharpe Portfolio cards and the gray Equal-Weight Baseline Portfolio cards (Cumulative Return, CAGR, Max Drawdown, and Annualized Volatility (realized)), with the note below them. On the right, a diagram of the rolling optimization: each optimization uses 250 days of data and is followed by a short out-of-sample period, and each one starts later than the one before](images/dashboard-guide/03-backtest-cards.png)
+![The Historical Performance Back Test heading with its date range of about a year. On the left, the blue Max Sharpe Portfolio cards and the gray Equal-Weight Baseline Portfolio cards (Cumulative Return, CAGR, Max Drawdown, and Annualized Volatility (realized)), with the note below them. On the right, a diagram of the rolling optimization: each optimization, labeled "250 days", is followed by a short out-of-sample period, and each one starts later than the one before](images/dashboard-guide/03-backtest-cards.png)
 
 The heading shows the period the back test covers. Over that period, the max Sharpe portfolio was periodically re-optimized using only the data available at each point in time, and the baseline was periodically reset to equal weights. The results are out of sample: each portfolio is scored on days that came after the data it was built from.
 
-The diagram beside the cards shows this schedule. Each bar is one optimization: the blue part is the previous 250 trading days of data it uses, and the orange part is the out-of-sample days that follow, during which the portfolio is held. The next optimization starts later and again uses only the data available at that point.
+The diagram beside the cards shows this schedule. Each bar is one optimization: the blue part is the previous trading year or so of data it uses (the exact window for the selected date is in the accordion below the weights table), and the orange part is the out-of-sample days that follow, during which the portfolio is held. The next optimization starts later and again uses only the data available at that point.
 
 Each portfolio has a row of cards. The blue cards are the max Sharpe portfolio, and the gray cards are the equal-weight baseline:
 
@@ -112,9 +112,9 @@ The **Ticker** dropdown selects which ticker the plot and the accuracy metrics s
 
 ### Forecast accuracy
 
-![The top of Timeseries Analysis. On the left, the Ticker dropdown and the Forecast accuracy table comparing the ARIMA and naive forecasts. On the right, a diagram of the walk-forward fitting (each fit uses 250 days of data and is scored on the next day, and each one starts a day later than the one before). Below them, side by side, the gray ARIMA vs. naive panel (relative MAE and skill) and the gray ARIMAX vs. naive and ARIMA panel (relative MAE and skill against each, and the number of days scored)](images/dashboard-guide/08-forecast-accuracy.png)
+![The top of Timeseries Analysis. On the left, the Ticker dropdown and the Forecast accuracy table comparing the ARIMA and naive forecasts. On the right, a diagram of the walk-forward fitting (each fit, labeled "250 days", is scored on the next day, and each one starts a day later than the one before). Below them, side by side, the gray ARIMA vs. naive panel (relative MAE and skill) and the gray ARIMAX vs. naive and ARIMA panel (relative MAE and skill against each, and the number of days scored)](images/dashboard-guide/08-forecast-accuracy.png)
 
-The diagram on the right shows how the forecasts are made. Each bar is one fit: the blue part is the previous 250 trading days the model is fitted on, and the orange part is the next day, the one it forecasts and is scored on. The window then moves forward one day for the next fit. ARIMA and ARIMAX are both fitted this way, on the same windows.
+The diagram on the right shows how the forecasts are made. Each bar is one fit: the blue part is the previous trading year or so of closes the model is fitted on (the exact window for the selected date is in the accordion below the plot), and the orange part is the next day, the one it forecasts and is scored on. The window then moves forward one day for the next fit. ARIMA and ARIMAX are both fitted this way, on the same windows.
 
 The **Forecast accuracy** table scores the ARIMA and naive forecasts on the same recent trading days, side by side. The line above it gives the number of days and their dates. These are the same trading days as the back test in Portfolio Optimization, about a year ending on the selected date. Their lengths are set separately, though, so the back test's accordion checks and says whether the two cover the same days.
 
