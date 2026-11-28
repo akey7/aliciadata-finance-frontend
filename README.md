@@ -6,7 +6,7 @@ AliciaData Finance Frontend is a Python/Gradio dashboard for exploring quantitat
 
 The dashboard presents two complementary analytical workflows:
 
-- **Time-series forecasting:** Compare observed stock prices with one-day-ahead ARIMA, ARIMAX (with lagged exogenous regressors), and naive forecasts, inspect the models used for individual predictions, and evaluate out-of-sample accuracy using RMSE, MAE, MAPE, relative MAE, forecast skill, and directional accuracy.
+- **Time-series forecasting:** Compare observed stock prices with one-day-ahead ARIMA forecasts, ARIMAX forecasts (a regression on lagged exogenous variables, currently a market index, with ARMA errors), and a naive random-walk baseline; inspect the model order behind each prediction; and evaluate out-of-sample accuracy using RMSE, MAE, MAPE, relative MAE, forecast skill, and directional accuracy, including whether the exogenous regressors improve on ARIMA alone.
 - **Portfolio optimization:** Explore the mean-variance efficient frontier, Monte Carlo-simulated portfolios, minimum-variance and maximum-Sharpe portfolios, risk-adjusted performance, and portfolio allocations, plus a walk-forward back test of the maximum-Sharpe portfolio against an equal-weight baseline.
 
 The application separates computationally intensive modeling from interactive presentation. The backend performs statistical estimation, model evaluation, simulation, and optimization, then publishes dated results to a self-hosted S3-compatible object store ([Garage](https://garagehq.deuxfleurs.fr/)). The frontend retrieves and validates those results for visualization without repeating the underlying numerical computations.
@@ -19,7 +19,7 @@ This architecture supports a lightweight deployment while preserving analytical 
 
 ## Documentation
 
-- **[Dashboard Guide](docs/DASHBOARD_GUIDE.md):** What each control, plot, and table shows, how each model compares with its naive baseline, and which direction is better for each metric.
+- **[Dashboard Guide](docs/DASHBOARD_GUIDE.md):** What each control, plot, and table shows, how each model compares with its naive baseline (and ARIMAX with ARIMA), and which direction is better for each metric.
 - **[Architecture and Installation](docs/ARCHITECTURE_AND_INSTALLATION.md):** Object storage and data flow, local installation, configuration, execution, testing, and deployment.
 - **[Interface Contract](docs/INTERFACE_CONTRACT.md):** Versioned data formats, schema definitions, compatibility requirements, and backend/frontend integration.
 
@@ -27,7 +27,7 @@ This architecture supports a lightweight deployment while preserving analytical 
 
 **[AliciaData Finance Backend — Analytical Backend](https://github.com/akey7/aliciadata-finance-backend)**
 
-The backend contains the numerical modeling, walk-forward evaluation, constrained portfolio optimization, Monte Carlo simulation, and result-generation pipeline.
+The backend contains the numerical modeling (including the ARIMA and ARIMAX forecasts), walk-forward evaluation, constrained portfolio optimization, Monte Carlo simulation, and result-generation pipeline.
 
 For mathematical methods, evaluation results, and limitations, see the [Methods and Results](https://akey7.github.io/posts/aliciadata-finance/) document.
 

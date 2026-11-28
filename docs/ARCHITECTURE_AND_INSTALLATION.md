@@ -18,8 +18,10 @@ The backend does all the modeling and publishes its results; this app only lists
        portfolio_backtest_daily.csv          optional (contract v36+)
        portfolio_backtest_metadata.yml       optional (contract v36+)
    <time series folder>/YYYY-MM-DD/
-       all_forecasts.csv                     marker
-       all_forecasts_metadata.yml            optional (contract v21+)
+       all_forecasts.csv                     marker; ARIMA, naive, and
+                                             ARIMAX (v54+) forecasts
+       all_forecasts_metadata.yml            optional (contract v21+); ARIMAX
+                                             metrics and regressors (v55+)
             │
             ▼
  app.py   entry point; FSFinance builds the single Gradio page
@@ -45,10 +47,11 @@ The backend does all the modeling and publishes its results; this app only lists
                                                   optimization diagram (static/), growth of $1
             ## Latest Optimization                frontier, random portfolios, weights
           # Timeseries Analysis      ticker and backend metrics beside the rolling
-                                     estimation diagram (static/), with the ARIMA
-                                     vs. naive and ARIMAX (v55+) summaries under
-                                     it; then the actual, ARIMA, ARIMAX (v54+),
-                                     and naive plot, full width
+                                     estimation diagram (static/); then the ARIMA
+                                     vs. naive and ARIMAX (v55+) summaries side by
+                                     side; then the actual, ARIMA, ARIMAX (v54+),
+                                     and naive plot, full width; then the methods
+                                     accordion (incl. reading the ARIMAX comparisons)
           disclaimer, once at the bottom
             │
             ▼
@@ -58,6 +61,22 @@ The backend does all the modeling and publishes its results; this app only lists
 The files the backend delivers, and how the app must read them, are specified in the [Interface Contract](INTERFACE_CONTRACT.md). That file is a read-only mirror of the copy in the backend repo. The app requires contract v4 or later data; older files are reported on the dashboard instead of being displayed.
 
 All data lives in one S3 bucket, served by a self-hosted [Garage](https://garagehq.deuxfleurs.fr/) server on the same VPS as this app (see "Hosting"), with two top-level folders, one for portfolio optimization and one for time series forecasts. The backend stores each run's files in a date folder inside each, at keys `<folder>/YYYY-MM-DD/<file>`, where the date is the last NYSE trading day in the data. A dropdown at the top of the app lists the dates whose data is complete in both folders, newest first, and selects the newest by default. The list is refreshed on every page load, and the page's two stacked sections, **Portfolio Optimization** (top) and **Timeseries Analysis** (below), show data from the selected date only. The Portfolio Optimization section has two parts, **Historical Performance Back Test** and **Latest Optimization**; dates before contract v36 have no back test files and show a message in place of the first. Objects directly under a top-level folder (left by older backend versions) are ignored. The read-only access key needs permission to **list** the bucket as well as to read objects.
+
+### Forecast files and optional columns
+
+`all_forecasts.csv` is a wide table with a group of columns per ticker, and newer contract versions add columns, so `data_loading.py` finds each column by its **exact suffix** rather than by position or by a substring. For a ticker `T`:
+
+| Columns | Contract | Loaded as |
+| ------- | -------- | --------- |
+| `T` (actual close), `T_arima` (ARIMA forecast) | all versions | float; a ticker exists when both are present |
+| `T_arima_p`, `T_arima_d`, `T_arima_q` | v16, v18 | nullable integers (optional) |
+| `T_naive` | v19 | float (optional) |
+| `T_arimax` | v54 | float (optional) |
+| `T_arimax_p`, `T_arimax_d`, `T_arimax_q` | v54 | nullable integers (optional) |
+
+Exact suffixes matter since v54: `T_arimax` contains `_arima` but does not end with it, and `T_arimax_p` does not end with `_arima_p`, so the ARIMA lookups never pick up the ARIMAX columns. A malformed optional column is dropped with a console message instead of rejecting the file, and a date folder without a column simply shows nothing for it (for example, no ARIMAX line before v54).
+
+`all_forecasts_metadata.yml` holds every accuracy metric; the app never computes one. Since v55 each ticker may have an `arimax` block, including its comparisons with the naive forecast and with ARIMA (`vs_naive`, `vs_arima`), and `models.arimax.exogenous_variables` lists the ARIMAX regressors, which the app names by their symbol. Both are optional: they load as `None` when absent, and a malformed ARIMAX block is skipped with a console message so the ARIMA and naive metrics still show. Ticker keys in this file are lowercase and are matched case-insensitively.
 
 ### Hosting
 
@@ -232,7 +251,7 @@ There is no automatic rollback. To roll back, revert the change on `main` and de
 
 1. `input/`: Holds input data downloaded from backend, one folder per date: `input/YYYY-MM-DD/<file>`, one folder per date viewed. If it does not exist, `app.py` creates it before access. Files directly in `input/` (from app versions before the date folders) are no longer used and can be deleted.
 
-2. `tests/`: Unit tests for the data loaders (including the optional forecast columns, `all_forecasts_metadata.yml`, and the back test files), the available-date logic, bucket listing, and the app's text describing how forecasts are made. They build synthetic files in a temporary folder or use a fake S3 client, and never touch `input/` or the network. Run them from the repo root with `uv run pytest`.
+2. `tests/`: Unit tests for the data loaders (including the optional forecast columns, the exact-suffix matching that keeps ARIMA and ARIMAX columns apart, `all_forecasts_metadata.yml` with and without its ARIMAX blocks, and the back test files), the available-date logic, bucket listing, the date cache, and the app's text and tooltips describing how forecasts are made and compared. They build synthetic files in a temporary folder or use a fake S3 client, and never touch `input/` or the network. Run them from the repo root with `uv run pytest`.
 
 3. `static/`: Static images shown on the dashboard, committed to the repo and copied into the Docker image. `app.py` registers the folder with `gr.set_static_paths()`, so Gradio serves its files directly (at `/gradio_api/file=<absolute path>`) without copying them to its cache; no other folder is exposed. Use lowercase file names without spaces, because the production container's file system is case-sensitive.
 

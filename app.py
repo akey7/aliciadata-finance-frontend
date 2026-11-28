@@ -2802,9 +2802,9 @@ class FSFinance:
             # repeated here; the date dropdown at the top shows it.
             timeseries_status_md = gr.Markdown("")
             # A row with the ticker and the accuracy table (left half) beside
-            # the rolling estimation diagram with a gray panel of the
-            # ARIMA-vs-naive summary under it (right half); then the plot on its own
-            # full-width row; then the full-width accordion explaining how to
+            # the rolling estimation diagram (right half); then a row with the
+            # ARIMA and ARIMAX summary panels, half each; then the plot on its
+            # own full-width row; then the full-width accordion explaining how to
             # read the metrics and how the forecasts are made. On narrow
             # screens the diagram moves below the metrics.
             with gr.Row(equal_height=False):
@@ -2823,16 +2823,28 @@ class FSFinance:
                     scale=1, min_width=HALF_COLUMN_MIN_WIDTH, visible=False
                 ) as forecast_diagram_column:
                     gr.HTML(diagram_html(FORECAST_DIAGRAM_FILE, FORECAST_DIAGRAM_ALT))
-                    # Under the diagram. Hidden when there is no summary (no
-                    # metrics for this date or ticker), so no empty gray
-                    # panel shows.
-                    with gr.Column(variant="panel", visible=False) as summary_panel:
-                        metrics_summary_md = gr.Markdown("")
-                    # ARIMAX against naive and ARIMA (contract v55), under the
-                    # ARIMA panel. Hidden for dates or tickers without ARIMAX
-                    # metrics.
-                    with gr.Column(variant="panel", visible=False) as arimax_panel:
-                        arimax_summary_md = gr.Markdown("")
+
+            # The two summary panels side by side, each half the page width:
+            # ARIMA vs. naive on the left, ARIMAX vs. naive and ARIMA
+            # (contract v55) on the right. Each is hidden when it has nothing
+            # to show (no metrics for this date or ticker, or no ARIMAX
+            # before v55), so no empty gray panel appears; the other panel
+            # then takes the row. On narrow screens the right one moves below.
+            with gr.Row(equal_height=True):
+                with gr.Column(
+                    scale=1,
+                    min_width=HALF_COLUMN_MIN_WIDTH,
+                    variant="panel",
+                    visible=False,
+                ) as summary_panel:
+                    metrics_summary_md = gr.Markdown("")
+                with gr.Column(
+                    scale=1,
+                    min_width=HALF_COLUMN_MIN_WIDTH,
+                    variant="panel",
+                    visible=False,
+                ) as arimax_panel:
+                    arimax_summary_md = gr.Markdown("")
 
             @gr.render(
                 inputs=[date_dropdown, marker_state, ticker_dropdown],
