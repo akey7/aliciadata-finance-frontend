@@ -17,7 +17,7 @@ This guide deliberately stays brief on methods. For how the results are computed
 
 The dashboard is a single page, read from top to bottom:
 
-1. **AliciaData Finance:** links to this guide and to the Methods and Results document, then the date selector, the information about individual assets, and when the selected date was computed.
+1. **AliciaData Finance:** links to this guide and to the Methods and Results document, then the date selector, the information about and names of individual assets, and when the selected date was computed.
 2. **Portfolio Optimization:**
    - **Historical Performance Back Test:** how an optimized portfolio did over about the last year of trading days, compared with an equal-weight baseline.
    - **Latest Optimization:** the optimized portfolios estimated from the most recent data.
@@ -37,11 +37,15 @@ Changing the date reloads **both** sections from that date's results, so everyth
 
 Every date's results use only the prices up to that day, as if the data ended then, so you can step back through the dates to see how the results changed over time. The collapsed **About this date's data...** accordion under the dropdown says when the selected date was computed.
 
-### Information about individual assets
+### Information about and names of individual assets
 
-![The opened individual assets accordion: a table of tickers with their annualized return and annualized volatility](images/dashboard-guide/02-individual-assets.png)
+![The opened individual assets accordion: a table of tickers with their full names, annualized return, and annualized volatility](images/dashboard-guide/02-individual-assets.png)
 
-This collapsed accordion lists every ticker in the selected run, each held on its own, with its **annualized return (%)** (higher is better) and **annualized volatility (σ, %)** (lower is better). Click a column header to sort by it. The table helps explain where the portfolios in the Latest Optimization plot sit.
+This collapsed accordion lists every ticker in the selected run, each held on its own. These are the same tickers that are optimized in Portfolio Optimization and forecast in Timeseries Analysis.
+
+The **Name** column, second in the table, gives each ticker's full name and, in parentheses, what kind of security it is, such as an exchange-traded fund or a common stock. Use it to see what a short ticker symbol stands for. The names come from the market data provider and are fetched when the backend computes each date. The column appears only for dates whose results include the names. Older dates show the table without it.
+
+Each ticker also has its **annualized return (%)** (higher is better) and **annualized volatility (σ, %)** (lower is better). Click a column header to sort by it. The table helps explain where the portfolios in the Latest Optimization plot sit.
 
 ### Why you cannot choose your own tickers
 
