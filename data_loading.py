@@ -1,7 +1,7 @@
 """
 Load and validate the files the backend delivers to the S3 bucket.
 
-Every loader in this module follows docs/INTERFACE_CONTRACT.md (contract version 52)
+Every loader in this module follows docs/INTERFACE_CONTRACT.md (contract version 56)
 and raises DataLoadError with a human-readable message when a file is
 missing, does not parse, predates contract v4, or lacks a required key,
 column, group, or dataset. Anything the contract does not require is ignored,
@@ -28,7 +28,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
-CONTRACT_VERSION = 55
+CONTRACT_VERSION = 56
 # Format of `computed_at` in the metadata files (contract v48), in UTC.
 UTC_TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -40,6 +40,8 @@ FORECASTS_METADATA_KEY = "all_forecasts_metadata.yml"
 # Optional (added in contract v36); not part of the date availability rule.
 BACKTEST_DAILY_KEY = "portfolio_backtest_daily.csv"
 BACKTEST_METADATA_KEY = "portfolio_backtest_metadata.yml"
+# Optional (added in contract v56); not part of the date availability rule.
+TICKER_NAMES_KEY = "ticker_names.yml"
 
 SUPPORTED_ANNUALIZATION = "arithmetic"
 SUPPORTED_BACKTEST_ANNUALIZATION = "compounded"
@@ -1795,6 +1797,41 @@ def load_backtest_metadata(path: str) -> BacktestMetadata:
             document, "final_optimization", _parse_final_optimization
         ),
     )
+
+
+def load_ticker_names(path: str) -> dict[str, str]:
+    """
+    Load ticker_names.yml (contract v56): a flat map from each symbol (the
+    uppercase tickers, plus the ARIMAX exogenous variables such as `I:SPX`)
+    to its full name, a display string such as `NVIDIA Corp (Common
+    Stock)`.
+
+    Each value is kept as one display string, never parsed. An entry whose
+    symbol or name is not a non-empty string is skipped with a console
+    message, so the other names can still be shown. The file is not a
+    source of the ticker list: look names up by symbol.
+
+    Parameters
+    ----------
+    path : str
+        Local path of the downloaded file.
+
+    Returns
+    -------
+    dict[str, str]
+        Symbol -> full name.
+    """
+    key = TICKER_NAMES_KEY
+    names = {}
+    for symbol, name in _read_yaml_mapping(path, key).items():
+        if not isinstance(symbol, str) or not symbol.strip():
+            print(f"Ignoring a non-text symbol in `{key}`: {symbol!r}")
+            continue
+        if not isinstance(name, str) or not name.strip():
+            print(f"Ignoring `{symbol}` in `{key}`: its name is not non-empty text.")
+            continue
+        names[symbol] = name.strip()
+    return names
 
 
 def final_optimization_agrees(

@@ -17,6 +17,8 @@ The backend does all the modeling and publishes its results; this app only lists
        portfolio_optimization_plot_data.h5
        portfolio_backtest_daily.csv          optional (contract v36+)
        portfolio_backtest_metadata.yml       optional (contract v36+)
+       ticker_names.yml                      optional (contract v56+); full
+                                             names of tickers and regressors
    <time series folder>/YYYY-MM-DD/
        all_forecasts.csv                     marker; ARIMA, naive, and
                                              ARIMAX (v54+) forecasts
@@ -40,7 +42,8 @@ The backend does all the modeling and publishes its results; this app only lists
    └─ 3. DISPLAY   per visitor (selected date and ticker in Gradio state)
           # AliciaData Finance       page title (the display name)
           links to the docs          dashboard guide; methods and results
-          date selector              date dropdown; individual assets accordion;
+          date selector              date dropdown; individual assets accordion
+                                     (with ticker names, v56+);
                                      "About this date's data" accordion (computed_at)
           # Portfolio Optimization
             ## Historical Performance Back Test   metric cards beside the rolling
