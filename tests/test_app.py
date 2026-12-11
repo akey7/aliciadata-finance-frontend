@@ -38,6 +38,7 @@ from app import (
 )
 from app import (
     assets_caption_markdown,
+    assets_column_widths,
     assets_df,
     constraints_markdown,
     FSFinance,
@@ -81,6 +82,7 @@ from app import (
     arimax_reading_markdown,
     arimax_summary_markdown,
     regressors_text,
+    symbol_label,
 )
 from data_loading import (
     ArimaxMetrics,
@@ -550,6 +552,30 @@ def test_arimax_reading_fills_regressors_and_days():
     assert "investment advice" not in text.lower()
 
 
+SPX_NAMES = {"I:SPX": "Standard & Poor's 500 (indices)"}
+
+
+def test_symbol_label_adds_the_name_when_known():
+    assert symbol_label("I:SPX", SPX_NAMES) == "I:SPX (Standard & Poor's 500 (indices))"
+    assert symbol_label("I:NDX", SPX_NAMES) == "I:NDX"
+    assert symbol_label("I:SPX", None) == "I:SPX"
+
+
+def test_regressors_text_names_each_regressor_it_can():
+    assert regressors_text([spx(), spx(symbol="I:VIX")], SPX_NAMES) == (
+        "the previous trading day's log return of I:SPX (Standard & Poor's 500 "
+        "(indices)) and the previous trading day's log return of I:VIX"
+    )
+
+
+def test_arimax_reading_names_the_regressor_from_ticker_names():
+    text = arimax_reading_markdown(arimax_forecasts_metadata([spx()]), SPX_NAMES)
+    assert (
+        "ARIMAX adds the previous trading day's log return of I:SPX "
+        "(Standard & Poor's 500 (indices)) as a regressor."
+    ) in text
+
+
 def test_arimax_reading_absent_before_v55():
     assert arimax_reading_markdown(arimax_forecasts_metadata(None)) == ""
     assert arimax_reading_markdown(None) == ""
@@ -742,6 +768,51 @@ def test_assets_df_numeric_and_sorted_by_return():
 
 def test_assets_df_absent_before_v32():
     assert assets_df(v32_namespace(assets=None)) is None
+
+
+def test_assets_df_names_are_the_second_column():
+    names = {
+        "XLE": "Energy Select Sector SPDR Fund (Exchange-Traded Fund)",
+        "QQQ": "Invesco QQQ Trust (Exchange-Traded Fund)",
+        # FXE is left unnamed; I:SPX is an exogenous variable, not an asset.
+        "I:SPX": "Standard & Poor's 500 (indices)",
+    }
+    df = assets_df(v32_namespace(), names)
+    assert list(df.columns) == [
+        "Ticker",
+        "Name",
+        "Annualized return (%)",
+        "Annualized volatility (σ, %)",
+    ]
+    assert df.values.tolist() == [
+        ["XLE", names["XLE"], 38.9, 19.4],
+        ["QQQ", names["QQQ"], 30.2, 18.0],
+        ["FXE", "", -2.1, 7.46],
+    ]
+
+
+def test_assets_column_widths():
+    with_names = assets_df(v32_namespace(), {"XLE": "Energy"}).columns
+    assert assets_column_widths(with_names) == ["10%", "50%", "20%", "20%"]
+    # Without names, Gradio sizes the columns to their contents.
+    assert assets_column_widths(assets_df(v32_namespace()).columns) is None
+
+
+@pytest.mark.parametrize("names", [None, {}])
+def test_assets_df_has_no_name_column_without_ticker_names(names):
+    assert "Name" not in assets_df(v32_namespace(), names).columns
+
+
+def test_date_data_incomplete_when_published_ticker_names_failed():
+    assert date_data().complete()
+    assert date_data(
+        ticker_names={"XLE": "Energy"}, ticker_names_published=True
+    ).complete()
+    assert not date_data(
+        ticker_names=None,
+        ticker_names_error="`2026-10-30/ticker_names.yml` could not be downloaded.",
+        ticker_names_published=True,
+    ).complete()
 
 
 def test_constraints_markdown():
@@ -1293,7 +1364,9 @@ def cache_only_app(loaded):
     fsf._cache = OrderedDict()
     fsf._cache_lock = threading.Lock()
 
-    def load_date(date, forecasts_metadata_published, backtest_published):
+    def load_date(
+        date, forecasts_metadata_published, backtest_published, ticker_names_published
+    ):
         loaded.append(date)
         return SimpleNamespace(date=date, complete=lambda: True)
 
@@ -1304,7 +1377,7 @@ def cache_only_app(loaded):
 def test_date_cache_keeps_at_most_max_cached_dates():
     loaded = []
     fsf = cache_only_app(loaded)
-    etags = ("m", "f", None, None, None)
+    etags = ("m", "f", None, None, None, None)
     dates = [f"2026-01-{day:02d}" for day in range(1, MAX_CACHED_DATES + 2)]
     for date in dates:
         fsf.date_data(date, etags)
@@ -1318,7 +1391,7 @@ def test_date_cache_keeps_at_most_max_cached_dates():
 def test_date_cache_reuse_makes_a_date_most_recent():
     loaded = []
     fsf = cache_only_app(loaded)
-    etags = ("m", "f", None, None, None)
+    etags = ("m", "f", None, None, None, None)
     dates = [f"2026-01-{day:02d}" for day in range(1, MAX_CACHED_DATES + 1)]
     for date in dates:
         fsf.date_data(date, etags)
@@ -1333,8 +1406,16 @@ def test_date_cache_reuse_makes_a_date_most_recent():
 def test_date_cache_reloads_a_date_whose_files_changed():
     loaded = []
     fsf = cache_only_app(loaded)
-    fsf.date_data("2026-01-02", ("m1", "f", None, None, None))
-    fsf.date_data("2026-01-02", ("m2", "f", None, None, None))
+    fsf.date_data("2026-01-02", ("m1", "f", None, None, None, None))
+    fsf.date_data("2026-01-02", ("m2", "f", None, None, None, None))
+    assert loaded == ["2026-01-02", "2026-01-02"]
+
+
+def test_date_cache_reloads_a_date_whose_ticker_names_appeared():
+    loaded = []
+    fsf = cache_only_app(loaded)
+    fsf.date_data("2026-01-02", ("m", "f", None, None, None, None))
+    fsf.date_data("2026-01-02", ("m", "f", None, None, None, "n"))
     assert loaded == ["2026-01-02", "2026-01-02"]
 
 

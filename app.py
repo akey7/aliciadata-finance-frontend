@@ -26,6 +26,7 @@ from data_loading import (
     OPTIMIZATION_METADATA_KEY,
     ORDER_SUFFIXES,
     PLOT_DATA_KEY,
+    TICKER_NAMES_KEY,
     UTC_TIMESTAMP_FORMAT,
     BacktestMetadata,
     DataLoadError,
@@ -46,6 +47,7 @@ from data_loading import (
     load_forecasts_metadata,
     load_optimization_metadata,
     load_plot_data,
+    load_ticker_names,
     naive_column,
     optimization_files_agree,
 )
@@ -96,6 +98,10 @@ FORECASTS_METADATA_UNPUBLISHED = (
 BACKTEST_UNPUBLISHED = (
     "Back test results are not available for this date. The backend publishes "
     "them from interface contract v36 on."
+)
+TICKER_NAMES_UNPUBLISHED = (
+    "Ticker names are not available for this date. The backend publishes "
+    "them from interface contract v56 on."
 )
 
 # Time series plot: one fixed color per series (Okabe-Ito, colorblind-safe).
@@ -210,6 +216,8 @@ class DateData:
     forecasts_metadata_published says whether the folder listing showed it.
     The two back test files are optional (contract v36+) in the same way:
     backtest_published says whether the listing showed either of them.
+    ticker_names.yml is optional (contract v56+) in the same way:
+    ticker_names_published says whether the listing showed it.
     """
 
     date: str
@@ -227,12 +235,15 @@ class DateData:
     backtest_metadata: BacktestMetadata | None
     backtest_metadata_error: str | None
     backtest_published: bool
+    ticker_names: dict[str, str] | None = None
+    ticker_names_error: str | None = None
+    ticker_names_published: bool = False
 
     def complete(self):
         """
         Return True if every file the date folder has loaded without
-        errors. A date without the optional forecasts metadata or back test
-        files can still be complete.
+        errors. A date without the optional forecasts metadata, back test,
+        or ticker names files can still be complete.
         """
         return (
             self.metadata is not None
@@ -243,6 +254,7 @@ class DateData:
                 not self.backtest_published
                 or (self.backtest_daily is not None and self.backtest_metadata is not None)
             )
+            and (self.ticker_names is not None or not self.ticker_names_published)
         )
 
 
@@ -301,18 +313,46 @@ def arimax_model_label(p, d, q):
     return f"ARIMAX({p}, {d}, {q}) on log prices ({fit})"
 
 
-def regressors_text(exogenous_variables):
+def symbol_label(symbol, ticker_names=None):
+    """
+    Label a symbol with its full name from ticker_names.yml (contract v56),
+    e.g. "I:SPX (Standard & Poor's 500 (indices))". The name is shown as
+    the backend delivers it, never parsed or hard-coded.
+
+    Parameters
+    ----------
+    symbol : str
+        A ticker or exogenous variable symbol, exactly as published.
+
+    ticker_names : dict[str, str] | None
+        Symbol -> full name, or None if the date has no names.
+
+    Returns
+    -------
+    str
+        The symbol followed by its name in parentheses, or the symbol alone
+        when the date has no name for it.
+    """
+    name = (ticker_names or {}).get(symbol)
+    return f"{symbol} ({name})" if name else symbol
+
+
+def regressors_text(exogenous_variables, ticker_names=None):
     """
     Describe the ARIMAX regressors in words, from
     `models.arimax.exogenous_variables`. Built from the fields the
     backend publishes (symbol, transform, lag), so nothing is assumed
     about which series they are: e.g. "the previous trading day's log
-    return of I:SPX".
+    return of I:SPX". Each symbol is followed by its full name when the
+    date's ticker names (contract v56) have one (see symbol_label).
 
     Parameters
     ----------
     exogenous_variables : list[ExogenousVariable]
         The regressors, at least one.
+
+    ticker_names : dict[str, str] | None
+        Symbol -> full name, or None if the date has no names.
 
     Returns
     -------
@@ -323,20 +363,19 @@ def regressors_text(exogenous_variables):
     for variable in exogenous_variables:
         transform = (variable.transform or "value").replace("_", " ")
         lag = variable.lag_sessions
+        label = symbol_label(variable.symbol, ticker_names)
         if lag == 1:
-            parts.append(f"the previous trading day's {transform} of {variable.symbol}")
+            parts.append(f"the previous trading day's {transform} of {label}")
         elif lag is None or lag == 0:
-            parts.append(f"the {transform} of {variable.symbol}")
+            parts.append(f"the {transform} of {label}")
         else:
-            parts.append(
-                f"the {transform} of {variable.symbol} from {lag} trading days earlier"
-            )
+            parts.append(f"the {transform} of {label} from {lag} trading days earlier")
     if len(parts) == 1:
         return parts[0]
     return ", ".join(parts[:-1]) + f" and {parts[-1]}"
 
 
-def arimax_reading_markdown(forecasts_metadata):
+def arimax_reading_markdown(forecasts_metadata, ticker_names=None):
     """
     Generate the "Reading the ARIMAX comparisons" part of the methods
     accordion: the contract's suggested wording near the ARIMAX metrics
@@ -350,6 +389,10 @@ def arimax_reading_markdown(forecasts_metadata):
     ----------
     forecasts_metadata : ForecastsMetadata | None
         Loaded forecasts metadata, if available.
+
+    ticker_names : dict[str, str] | None
+        Symbol -> full name (contract v56), used to name the regressors;
+        None if the date has no names.
 
     Returns
     -------
@@ -365,7 +408,8 @@ def arimax_reading_markdown(forecasts_metadata):
     return os.linesep.join(
         [
             "### Reading the ARIMAX comparisons",
-            f"ARIMAX adds {regressors_text(variables)} as {noun}. Relative MAE "
+            f"ARIMAX adds {regressors_text(variables, ticker_names)} as {noun}. "
+            "Relative MAE "
             "against ARIMA below 1 means the regressors helped over ARIMA alone "
             f"during these {n} trading days; values close to 1 mean they made "
             "little difference. Values near 1 are expected, because past values of "
@@ -694,29 +738,42 @@ def problem_types_markdown(metadata):
     )
 
 
-def assets_df(metadata):
+def assets_df(metadata, ticker_names=None):
     """
     Create a table of each ticker held on its own (contract v32 `assets`):
     annualized (arithmetic) return and volatility, in percent, rounded to
     two decimals. Values stay numbers so the table sorts numerically when
     a column header is clicked. Rows are sorted by return, highest first.
 
+    When the date has ticker names (contract v56 ticker_names.yml), a
+    "Name" column follows "Ticker", looked up by the uppercase symbol; a
+    ticker the file does not name gets an empty cell. Without names (older
+    dates, or a file that failed to load), the column is left out.
+
     Parameters
     ----------
     metadata : OptimizationMetadata
         Loaded optimization metadata.
 
+    ticker_names : dict[str, str] | None
+        Symbol -> full name from load_ticker_names(), or None if the date
+        has none.
+
     Returns
     -------
     pd.DataFrame | None
-        Columns "Ticker", "Annualized return (%)", and "Annualized
-        volatility (σ, %)", or None if the date has no `assets` section.
+        Columns "Ticker", "Name" (only with ticker names), "Annualized
+        return (%)", and "Annualized volatility (σ, %)", or None if the
+        date has no `assets` section.
     """
     if metadata.assets is None:
         return None
+    columns = {"Ticker": list(metadata.assets)}
+    if ticker_names:
+        columns["Name"] = [ticker_names.get(ticker, "") for ticker in metadata.assets]
     df = pd.DataFrame(
         {
-            "Ticker": list(metadata.assets),
+            **columns,
             "Annualized return (%)": [
                 round(point.annualized_return, 2) for point in metadata.assets.values()
             ],
@@ -728,6 +785,30 @@ def assets_df(metadata):
     return df.sort_values(
         by=["Annualized return (%)", "Ticker"], ascending=[False, True]
     ).reset_index(drop=True)
+
+
+def assets_column_widths(columns):
+    """
+    Widths of the individual assets table's columns, as percentages of the
+    table's width. With ticker names (contract v56), the "Name" column gets
+    half the table so full names fit on wide screens; the two numeric
+    columns get room for their titles on up to two lines. Without names,
+    Gradio sizes the columns to their contents.
+
+    Parameters
+    ----------
+    columns : Iterable[str]
+        Column names of the table from assets_df().
+
+    Returns
+    -------
+    list[str] | None
+        One width per column, or None to let Gradio size them.
+    """
+    if "Name" not in columns:
+        return None
+    widths = {"Ticker": "10%", "Name": "50%"}
+    return [widths.get(column, "20%") for column in columns]
 
 
 def weight_cap_binds(constraints):
@@ -1752,16 +1833,18 @@ class FSFinance:
         List the dates that are complete in both top-level folders, with
         the ETags of their marker files (`optimization_metadata.yml` and
         `all_forecasts.csv`) and of the optional `all_forecasts_metadata.yml`,
-        `portfolio_backtest_daily.csv`, and `portfolio_backtest_metadata.yml`.
-        Keys whose segment after the folder is not a valid date are ignored.
+        `portfolio_backtest_daily.csv`, `portfolio_backtest_metadata.yml`,
+        and `ticker_names.yml`. Keys whose segment after the folder is not
+        a valid date are ignored.
 
         Returns
         -------
-        tuple[dict[str, tuple[str, str, str | None, str | None, str | None]], str | None]
+        tuple[dict[str, tuple[str, str, str | None, str | None, str | None, str | None]], str | None]
             Available date -> (metadata ETag, forecasts ETag, forecasts
             metadata ETag, back test daily ETag, back test metadata ETag,
-            with None for an optional file the date does not have), newest
-            first, and an error message (None if dates were found).
+            ticker names ETag, with None for an optional file the date does
+            not have), newest first, and an error message (None if dates
+            were found).
         """
         if self.downloader is None:
             return {}, "The connection to the data storage could not be set up."
@@ -1789,6 +1872,7 @@ class FSFinance:
                 forecast_keys.get(f"{date}/{FORECASTS_METADATA_KEY}"),
                 portfolio_keys.get(f"{date}/{BACKTEST_DAILY_KEY}"),
                 portfolio_keys.get(f"{date}/{BACKTEST_METADATA_KEY}"),
+                portfolio_keys.get(f"{date}/{TICKER_NAMES_KEY}"),
             )
             for date in available_dates(portfolio_keys, forecast_keys)
         }
@@ -1833,11 +1917,17 @@ class FSFinance:
             print(f"Could not load {object_name}: {error}")
             return None, str(error)
 
-    def load_date(self, date, forecasts_metadata_published, backtest_published):
+    def load_date(
+        self,
+        date,
+        forecasts_metadata_published,
+        backtest_published,
+        ticker_names_published=False,
+    ):
         """
         Download and load the files from one date folder. The optional
-        all_forecasts_metadata.yml and back test files are downloaded only
-        if the folder listing showed them.
+        all_forecasts_metadata.yml, back test, and ticker_names.yml files
+        are downloaded only if the folder listing showed them.
 
         Parameters
         ----------
@@ -1849,6 +1939,9 @@ class FSFinance:
 
         backtest_published : bool
             True if the date folder has either back test file.
+
+        ticker_names_published : bool
+            True if the date folder has ticker_names.yml.
 
         Returns
         -------
@@ -1891,6 +1984,13 @@ class FSFinance:
         else:
             backtest_daily = backtest_metadata = None
             backtest_daily_error = backtest_metadata_error = BACKTEST_UNPUBLISHED
+        if ticker_names_published:
+            ticker_names, ticker_names_error = self.fetch_and_load(
+                PORTFOLIO_FOLDER_ENV, date, TICKER_NAMES_KEY, load_ticker_names
+            )
+        else:
+            ticker_names = None
+            ticker_names_error = TICKER_NAMES_UNPUBLISHED
         return DateData(
             date=date,
             metadata=metadata,
@@ -1907,6 +2007,9 @@ class FSFinance:
             backtest_metadata=backtest_metadata,
             backtest_metadata_error=backtest_metadata_error,
             backtest_published=backtest_published,
+            ticker_names=ticker_names,
+            ticker_names_error=ticker_names_error,
+            ticker_names_published=ticker_names_published,
         )
 
     def date_data(self, date, marker_etags):
@@ -1914,7 +2017,8 @@ class FSFinance:
         Return the data for a date, from the cache when possible.
 
         A cached date is reused only while the ETags of its marker files
-        (and of the optional forecasts metadata and back test files) are
+        (and of the optional forecasts metadata, back test, and ticker
+        names files) are
         unchanged, so a backend re-run of that date is downloaded again. Only
         complete dates are cached, so a failed download is retried on the
         next request. The cache holds at most MAX_CACHED_DATES dates: using
@@ -1928,10 +2032,10 @@ class FSFinance:
         date : str
             Date folder (`YYYY-MM-DD`).
 
-        marker_etags : tuple[str, str, str | None, str | None, str | None]
+        marker_etags : tuple[str, str, str | None, str | None, str | None, str | None]
             ETags of the date's optimization metadata, forecasts, forecasts
-            metadata, back test daily file, and back test metadata (None for
-            an optional file the date does not have).
+            metadata, back test daily file, back test metadata, and ticker
+            names (None for an optional file the date does not have).
 
         Returns
         -------
@@ -1949,6 +2053,7 @@ class FSFinance:
                 backtest_published=(
                     marker_etags[3] is not None or marker_etags[4] is not None
                 ),
+                ticker_names_published=marker_etags[5] is not None,
             )
             if data.complete():
                 self._cache[date] = (tuple(marker_etags), data)
@@ -1968,7 +2073,7 @@ class FSFinance:
         date : str | None
             Value of the date dropdown.
 
-        markers : dict[str, tuple[str, str, str | None, str | None, str | None]]
+        markers : dict[str, tuple[str, str, str | None, str | None, str | None, str | None]]
             Available dates and marker ETags from list_dates().
 
         Returns
@@ -2427,7 +2532,7 @@ class FSFinance:
             + metrics_windows_text(forecasts_metadata.training_window_returns, days)
         )
 
-    def timeseries_intro_markdown(self, forecasts, forecasts_metadata):
+    def timeseries_intro_markdown(self, forecasts, forecasts_metadata, ticker_names=None):
         """
         Generate the explanatory markdown of the Timeseries Analysis
         section, shown below the plot and metrics inside a collapsed accordion
@@ -2448,6 +2553,10 @@ class FSFinance:
         forecasts_metadata : ForecastsMetadata | None
             Loaded forecasts metadata, if available, for the metrics note,
             the training window length, and the order selection rule.
+
+        ticker_names : dict[str, str] | None
+            Symbol -> full name (contract v56), used to name the ARIMAX
+            regressors; None if the date has no names.
 
         Returns
         -------
@@ -2493,7 +2602,7 @@ class FSFinance:
         metrics_note = self.metrics_note_markdown(forecasts_metadata)
         if metrics_note:
             lines += ["### Reading the accuracy metrics", metrics_note]
-        arimax_note = arimax_reading_markdown(forecasts_metadata)
+        arimax_note = arimax_reading_markdown(forecasts_metadata, ticker_names)
         if arimax_note:
             lines.append(arimax_note)
         lines += [
@@ -2543,7 +2652,8 @@ class FSFinance:
         # date-selection title at the size of the "#" section
         # headings without making it a heading (the page title and the
         # section headings stay the only top-level headings), make the accordions' labels bold (its size
-        # stays the default), and give the back test cards a large value (the
+        # stays the default), let the individual assets table's column
+        # titles wrap onto more than one line, and give the back test cards a large value (the
         # last line, under its label) and each portfolio's colors, and fit the
         # static diagrams to their columns with a 50% gray border.
         css = """
@@ -2555,6 +2665,11 @@ class FSFinance:
         }
         .methods-accordion .label-wrap > span:first-child {
             font-weight: 700 !important;
+        }
+        .assets-table th, .assets-table th * {
+            white-space: normal !important;
+            text-overflow: clip !important;
+            overflow-wrap: normal !important;
         }
         .backtest-card p { margin: 0 !important; }
         .backtest-card p:last-child {
@@ -2621,19 +2736,30 @@ class FSFinance:
                 data = self.selected_data(date, markers)
                 if data is None or data.metadata is None:
                     return
-                assets = assets_df(data.metadata)
+                # The "Name" column (contract v56) appears only when the
+                # date has ticker_names.yml and it loaded.
+                assets = assets_df(data.metadata, data.ticker_names)
                 if assets is not None:
                     with gr.Accordion(
-                        "Information about individual assets...",
+                        "Information about and names of individual assets...",
                         open=False,
                         elem_classes=["methods-accordion"],
                     ):
                         gr.Markdown(assets_caption_markdown(data.metadata.constraints))
                         gr.DataFrame(
                             value=assets,
-                            datatype=["str", "number", "number"],
+                            datatype=[
+                                "str" if column in ("Ticker", "Name") else "number"
+                                for column in assets.columns
+                            ],
                             row_count=len(assets),
                             interactive=False,
+                            column_widths=assets_column_widths(assets.columns),
+                            # A long name wraps instead of being cut off on
+                            # narrow screens; the header CSS (.assets-table)
+                            # lets the numeric column titles wrap too.
+                            wrap=True,
+                            elem_classes=["assets-table"],
                         )
                 computed_md = date_computed_markdown(data.metadata)
                 if computed_md:
@@ -2914,7 +3040,7 @@ class FSFinance:
                     ),
                     "",
                     self.timeseries_intro_markdown(
-                        data.forecasts, data.forecasts_metadata
+                        data.forecasts, data.forecasts_metadata, data.ticker_names
                     ),
                     gr.update(visible=True),
                     gr.update(visible=True),

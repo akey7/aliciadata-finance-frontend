@@ -36,6 +36,7 @@ from data_loading import (
     load_forecasts,
     load_optimization_metadata,
     load_plot_data,
+    load_ticker_names,
     optimization_files_agree,
 )
 
@@ -1113,6 +1114,48 @@ def test_load_backtest_metadata_requires_metrics(tmp_path):
     del document["metrics"]["max_sharpe"]["cagr"]
     with pytest.raises(DataLoadError, match="metrics.max_sharpe.cagr"):
         load_backtest_metadata(write_yaml(tmp_path / "b.yml", document))
+
+
+# ---------------------------------------------------------------------------
+# ticker_names.yml (contract v56)
+# ---------------------------------------------------------------------------
+
+
+def test_load_ticker_names(tmp_path):
+    # The contract's example: tickers and an exogenous variable with a colon.
+    path = tmp_path / "ticker_names.yml"
+    path.write_text(
+        "I:SPX: Standard & Poor's 500 (indices)\n"
+        "NVDA: NVIDIA Corp (Common Stock)\n"
+        "VOO: Vanguard S&P 500 ETF (Exchange-Traded Fund)\n",
+        encoding="utf-8",
+    )
+    assert load_ticker_names(str(path)) == {
+        "I:SPX": "Standard & Poor's 500 (indices)",
+        "NVDA": "NVIDIA Corp (Common Stock)",
+        "VOO": "Vanguard S&P 500 ETF (Exchange-Traded Fund)",
+    }
+
+
+def test_load_ticker_names_skips_malformed_entries(tmp_path):
+    path = write_yaml(
+        tmp_path / "ticker_names.yml",
+        {"XLE": "Energy Select Sector SPDR Fund (Exchange-Traded Fund)", "QQQ": "", "FXE": 3},
+    )
+    assert load_ticker_names(path) == {
+        "XLE": "Energy Select Sector SPDR Fund (Exchange-Traded Fund)"
+    }
+
+
+def test_load_ticker_names_missing_file(tmp_path):
+    with pytest.raises(DataLoadError, match="not available"):
+        load_ticker_names(str(tmp_path / "ticker_names.yml"))
+
+
+def test_load_ticker_names_rejects_non_mapping(tmp_path):
+    path = write_yaml(tmp_path / "ticker_names.yml", ["XLE", "QQQ"])
+    with pytest.raises(DataLoadError, match="not a YAML mapping"):
+        load_ticker_names(path)
 
 
 def test_final_optimization_agrees(tmp_path):
