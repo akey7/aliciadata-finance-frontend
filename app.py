@@ -313,18 +313,46 @@ def arimax_model_label(p, d, q):
     return f"ARIMAX({p}, {d}, {q}) on log prices ({fit})"
 
 
-def regressors_text(exogenous_variables):
+def symbol_label(symbol, ticker_names=None):
+    """
+    Label a symbol with its full name from ticker_names.yml (contract v56),
+    e.g. "I:SPX (Standard & Poor's 500 (indices))". The name is shown as
+    the backend delivers it, never parsed or hard-coded.
+
+    Parameters
+    ----------
+    symbol : str
+        A ticker or exogenous variable symbol, exactly as published.
+
+    ticker_names : dict[str, str] | None
+        Symbol -> full name, or None if the date has no names.
+
+    Returns
+    -------
+    str
+        The symbol followed by its name in parentheses, or the symbol alone
+        when the date has no name for it.
+    """
+    name = (ticker_names or {}).get(symbol)
+    return f"{symbol} ({name})" if name else symbol
+
+
+def regressors_text(exogenous_variables, ticker_names=None):
     """
     Describe the ARIMAX regressors in words, from
     `models.arimax.exogenous_variables`. Built from the fields the
     backend publishes (symbol, transform, lag), so nothing is assumed
     about which series they are: e.g. "the previous trading day's log
-    return of I:SPX".
+    return of I:SPX". Each symbol is followed by its full name when the
+    date's ticker names (contract v56) have one (see symbol_label).
 
     Parameters
     ----------
     exogenous_variables : list[ExogenousVariable]
         The regressors, at least one.
+
+    ticker_names : dict[str, str] | None
+        Symbol -> full name, or None if the date has no names.
 
     Returns
     -------
@@ -335,20 +363,19 @@ def regressors_text(exogenous_variables):
     for variable in exogenous_variables:
         transform = (variable.transform or "value").replace("_", " ")
         lag = variable.lag_sessions
+        label = symbol_label(variable.symbol, ticker_names)
         if lag == 1:
-            parts.append(f"the previous trading day's {transform} of {variable.symbol}")
+            parts.append(f"the previous trading day's {transform} of {label}")
         elif lag is None or lag == 0:
-            parts.append(f"the {transform} of {variable.symbol}")
+            parts.append(f"the {transform} of {label}")
         else:
-            parts.append(
-                f"the {transform} of {variable.symbol} from {lag} trading days earlier"
-            )
+            parts.append(f"the {transform} of {label} from {lag} trading days earlier")
     if len(parts) == 1:
         return parts[0]
     return ", ".join(parts[:-1]) + f" and {parts[-1]}"
 
 
-def arimax_reading_markdown(forecasts_metadata):
+def arimax_reading_markdown(forecasts_metadata, ticker_names=None):
     """
     Generate the "Reading the ARIMAX comparisons" part of the methods
     accordion: the contract's suggested wording near the ARIMAX metrics
@@ -362,6 +389,10 @@ def arimax_reading_markdown(forecasts_metadata):
     ----------
     forecasts_metadata : ForecastsMetadata | None
         Loaded forecasts metadata, if available.
+
+    ticker_names : dict[str, str] | None
+        Symbol -> full name (contract v56), used to name the regressors;
+        None if the date has no names.
 
     Returns
     -------
@@ -377,7 +408,8 @@ def arimax_reading_markdown(forecasts_metadata):
     return os.linesep.join(
         [
             "### Reading the ARIMAX comparisons",
-            f"ARIMAX adds {regressors_text(variables)} as {noun}. Relative MAE "
+            f"ARIMAX adds {regressors_text(variables, ticker_names)} as {noun}. "
+            "Relative MAE "
             "against ARIMA below 1 means the regressors helped over ARIMA alone "
             f"during these {n} trading days; values close to 1 mean they made "
             "little difference. Values near 1 are expected, because past values of "
@@ -2500,7 +2532,7 @@ class FSFinance:
             + metrics_windows_text(forecasts_metadata.training_window_returns, days)
         )
 
-    def timeseries_intro_markdown(self, forecasts, forecasts_metadata):
+    def timeseries_intro_markdown(self, forecasts, forecasts_metadata, ticker_names=None):
         """
         Generate the explanatory markdown of the Timeseries Analysis
         section, shown below the plot and metrics inside a collapsed accordion
@@ -2521,6 +2553,10 @@ class FSFinance:
         forecasts_metadata : ForecastsMetadata | None
             Loaded forecasts metadata, if available, for the metrics note,
             the training window length, and the order selection rule.
+
+        ticker_names : dict[str, str] | None
+            Symbol -> full name (contract v56), used to name the ARIMAX
+            regressors; None if the date has no names.
 
         Returns
         -------
@@ -2566,7 +2602,7 @@ class FSFinance:
         metrics_note = self.metrics_note_markdown(forecasts_metadata)
         if metrics_note:
             lines += ["### Reading the accuracy metrics", metrics_note]
-        arimax_note = arimax_reading_markdown(forecasts_metadata)
+        arimax_note = arimax_reading_markdown(forecasts_metadata, ticker_names)
         if arimax_note:
             lines.append(arimax_note)
         lines += [
@@ -3004,7 +3040,7 @@ class FSFinance:
                     ),
                     "",
                     self.timeseries_intro_markdown(
-                        data.forecasts, data.forecasts_metadata
+                        data.forecasts, data.forecasts_metadata, data.ticker_names
                     ),
                     gr.update(visible=True),
                     gr.update(visible=True),

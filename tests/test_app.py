@@ -82,6 +82,7 @@ from app import (
     arimax_reading_markdown,
     arimax_summary_markdown,
     regressors_text,
+    symbol_label,
 )
 from data_loading import (
     ArimaxMetrics,
@@ -549,6 +550,30 @@ def test_arimax_reading_fills_regressors_and_days():
     assert "S&P" not in text
     assert DISCLAIMER_MD not in text
     assert "investment advice" not in text.lower()
+
+
+SPX_NAMES = {"I:SPX": "Standard & Poor's 500 (indices)"}
+
+
+def test_symbol_label_adds_the_name_when_known():
+    assert symbol_label("I:SPX", SPX_NAMES) == "I:SPX (Standard & Poor's 500 (indices))"
+    assert symbol_label("I:NDX", SPX_NAMES) == "I:NDX"
+    assert symbol_label("I:SPX", None) == "I:SPX"
+
+
+def test_regressors_text_names_each_regressor_it_can():
+    assert regressors_text([spx(), spx(symbol="I:VIX")], SPX_NAMES) == (
+        "the previous trading day's log return of I:SPX (Standard & Poor's 500 "
+        "(indices)) and the previous trading day's log return of I:VIX"
+    )
+
+
+def test_arimax_reading_names_the_regressor_from_ticker_names():
+    text = arimax_reading_markdown(arimax_forecasts_metadata([spx()]), SPX_NAMES)
+    assert (
+        "ARIMAX adds the previous trading day's log return of I:SPX "
+        "(Standard & Poor's 500 (indices)) as a regressor."
+    ) in text
 
 
 def test_arimax_reading_absent_before_v55():

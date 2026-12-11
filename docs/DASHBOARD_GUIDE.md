@@ -106,7 +106,7 @@ The collapsed **Portfolio optimization, random sampling, and back testing assump
 This section compares two kinds of one-day-ahead price forecasts with a **naive forecast**, which predicts that each day's close equals the most recent close before it:
 
 - **ARIMA** forecasts each ticker from its own past prices.
-- **ARIMAX** is the same kind of model with one or more outside series added as regressors, each taken from a day before the forecast (currently the previous trading day's return of a market index, named in the accordion by its data symbol). Comparing ARIMAX with ARIMA shows whether those extra inputs helped.
+- **ARIMAX** is the same kind of model with one or more outside series added as regressors, each taken from a day before the forecast (currently the previous trading day's return of a market index, named in the accordion by its data symbol followed by its full name, such as "I:SPX (Standard & Poor's 500 (indices))"). Comparing ARIMAX with ARIMA shows whether those extra inputs helped.
 
 A model adds value only when its errors are smaller than the naive forecast's. For how the forecasts are made and compared, see the [Methods and Results](https://akey7.github.io/posts/aliciadata-finance/) document.
 
