@@ -707,6 +707,57 @@ def portfolio_weights_df(metadata):
     return df
 
 
+def risk_free_rate_markdown(metadata):
+    """
+    Generate the "Risk-free rate" bullet of the optimization assumptions:
+    the rate, the series it comes from, and its observation date, plus a
+    note that the series changed in contract v57, so Sharpe ratios and
+    capital allocation lines differ slightly across that change.
+
+    The series is read from `risk_free_rate.source` and `.series` (contract
+    v57). Files without both keys use FRED's DTB3, per the contract. A
+    source or series the frontend does not describe is named as given.
+
+    Parameters
+    ----------
+    metadata : OptimizationMetadata
+        Loaded optimization metadata.
+
+    Returns
+    -------
+    str
+        One markdown bullet.
+    """
+    m = metadata
+    source, series = m.risk_free_rate_source, m.risk_free_rate_series
+    rate = f"{m.risk_free_rate:.2f}% per year"
+    observed = f"observed {m.risk_free_rate_date}"
+    if source is None and series is None:
+        return (
+            f"- **Risk-free rate:** {rate}, the 3-month U.S. Treasury bill rate "
+            f"(FRED series DTB3) {observed}. Dates computed under interface contract "
+            "v57 or later use the 3-month constant-maturity Treasury yield instead, "
+            "usually a few basis points higher, so their Sharpe ratios and capital "
+            "allocation lines differ slightly for that reason alone."
+        )
+    if source == "massive" and series == "yield_3_month":
+        description = (
+            "the 3-month U.S. Treasury yield (constant maturity, bond-equivalent "
+            "basis; Massive.com series yield_3_month)"
+        )
+    else:
+        description = (
+            f"a 3-month U.S. Treasury rate (source {source or 'not given'}, "
+            f"series {series or 'not given'})"
+        )
+    return (
+        f"- **Risk-free rate:** {rate}, {description} {observed}. Dates computed "
+        "before interface contract v57 used the 3-month Treasury bill rate (FRED "
+        "series DTB3), usually a few basis points lower, so their Sharpe ratios and "
+        "capital allocation lines differ slightly for that reason alone."
+    )
+
+
 def problem_types_markdown(metadata):
     """
     Generate one bullet explaining the abbreviations in the weights table's
@@ -2326,8 +2377,7 @@ class FSFinance:
             "- **Estimation window:** expected returns and covariances are estimated "
             "from the price history shown under the Latest Optimization heading, so "
             "the optimum is noisy and sensitive to the dates chosen.",
-            f"- **Risk-free rate:** {m.risk_free_rate:.2f}% per year, the 3-month U.S. "
-            f"Treasury bill rate (FRED series DTB3) observed {m.risk_free_rate_date}.",
+            risk_free_rate_markdown(m),
             "- **Weights** are in percent and rounded, so they may not sum to exactly 100%.",
             problem_types_markdown(m),
         ]
