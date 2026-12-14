@@ -1,7 +1,7 @@
 """
 Load and validate the files the backend delivers to the S3 bucket.
 
-Every loader in this module follows docs/INTERFACE_CONTRACT.md (contract version 56)
+Every loader in this module follows docs/INTERFACE_CONTRACT.md (contract version 57)
 and raises DataLoadError with a human-readable message when a file is
 missing, does not parse, predates contract v4, or lacks a required key,
 column, group, or dataset. Anything the contract does not require is ignored,
@@ -28,7 +28,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
-CONTRACT_VERSION = 56
+CONTRACT_VERSION = 57
 # Format of `computed_at` in the metadata files (contract v48), in UTC.
 UTC_TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -173,6 +173,12 @@ class OptimizationMetadata:
     started, as `YYYY-MM-DDTHH:MM:SSZ` in UTC, and which contract version it
     was written under. A date folder can be computed long after its date
     (contract v47), for example when past dates are backfilled.
+
+    risk_free_rate_source and risk_free_rate_series (contract v57, None for
+    older files or when absent) name where the risk-free rate comes from,
+    e.g. `massive` and `yield_3_month` (the 3-month constant-maturity
+    Treasury yield). Files without them use FRED's `DTB3` (the 3-month
+    Treasury bill rate on a discount basis).
     """
 
     date_from: str
@@ -193,6 +199,8 @@ class OptimizationMetadata:
     random_portfolios: RandomPortfolioStats | None = None
     computed_at: str | None = None
     contract_version: int | None = None
+    risk_free_rate_source: str | None = None
+    risk_free_rate_series: str | None = None
 
 
 @dataclass(frozen=True)
@@ -792,7 +800,9 @@ def load_optimization_metadata(path: str) -> OptimizationMetadata:
     four contract v32 sections (`max_return_portfolio`, `assets`,
     `constraints`, `random_portfolios`) are optional in the same way, each
     on its own, and so are the contract v48 keys `computed_at` and
-    `contract_version` (None when absent or malformed).
+    `contract_version` (None when absent or malformed) and the contract v57
+    keys `risk_free_rate.source` and `risk_free_rate.series` (None when
+    absent).
 
     Parameters
     ----------
@@ -866,6 +876,8 @@ def load_optimization_metadata(path: str) -> OptimizationMetadata:
         ),
         computed_at=_optional_utc_timestamp(document, "computed_at"),
         contract_version=_optional_int(document, "contract_version"),
+        risk_free_rate_source=_optional_str(document.get("risk_free_rate"), "source"),
+        risk_free_rate_series=_optional_str(document.get("risk_free_rate"), "series"),
     )
 
 

@@ -383,6 +383,22 @@ def test_metadata_ignores_malformed_contract_version(tmp_path, bad_version):
     assert metadata.contract_version is None
 
 
+def test_metadata_loads_v57_risk_free_rate_source_and_series(tmp_path):
+    document = v7_metadata()
+    document["risk_free_rate"]["source"] = "massive"
+    document["risk_free_rate"]["series"] = "yield_3_month"
+    metadata = load_optimization_metadata(write_yaml(tmp_path / "m.yml", document))
+    assert metadata.risk_free_rate_source == "massive"
+    assert metadata.risk_free_rate_series == "yield_3_month"
+    assert metadata.risk_free_rate == 4.05
+
+
+def test_metadata_v57_risk_free_rate_keys_absent_before_v57(tmp_path):
+    metadata = load_optimization_metadata(write_yaml(tmp_path / "m.yml", v7_metadata()))
+    assert metadata.risk_free_rate_source is None
+    assert metadata.risk_free_rate_series is None
+
+
 def test_clean_weights_zeroes_noise_only():
     cleaned = clean_weights(
         {"FXE": 3.055998668072217e-14, "XLE": 39.99999999999994, "NEG": -1e-9}

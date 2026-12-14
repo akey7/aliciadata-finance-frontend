@@ -34,6 +34,7 @@ from app import (
     portfolio_plot_subtitle,
     portfolio_weights_df,
     problem_types_markdown,
+    risk_free_rate_markdown,
     training_window_text,
 )
 from app import (
@@ -706,6 +707,8 @@ def v32_namespace(**overrides):
         },
         constraints=CAPPED,
         random_portfolios=random_stats(),
+        risk_free_rate_source=None,
+        risk_free_rate_series=None,
     )
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -748,6 +751,42 @@ def test_assumptions_explain_problem_types():
     assert problem_types_markdown(metadata) in assumptions_markdown(
         metadata, False
     ).splitlines()
+
+
+def test_risk_free_rate_markdown_before_v57_names_dtb3():
+    metadata = v32_namespace(risk_free_rate=4.04, risk_free_rate_date="2026-10-23")
+    text = risk_free_rate_markdown(metadata)
+    assert text.startswith("- **Risk-free rate:** 4.04% per year, ")
+    assert "Treasury bill rate (FRED series DTB3) observed 2026-10-23." in text
+    assert "v57 or later use the 3-month constant-maturity" in text
+    assert "\n" not in text
+    assert text in assumptions_markdown(metadata, False).splitlines()
+
+
+def test_risk_free_rate_markdown_v57_names_the_massive_yield():
+    metadata = v32_namespace(
+        risk_free_rate=4.1,
+        risk_free_rate_date="2026-12-10",
+        risk_free_rate_source="massive",
+        risk_free_rate_series="yield_3_month",
+    )
+    text = risk_free_rate_markdown(metadata)
+    assert text.startswith("- **Risk-free rate:** 4.10% per year, ")
+    assert "Massive.com series yield_3_month) observed 2026-12-10." in text
+    assert "before interface contract v57 used the 3-month Treasury bill rate" in text
+    assert "Treasury bill rate (FRED series DTB3) observed" not in text
+
+
+def test_risk_free_rate_markdown_names_an_unknown_series_as_given():
+    metadata = v32_namespace(
+        risk_free_rate=4.1,
+        risk_free_rate_date="2026-12-10",
+        risk_free_rate_source="other",
+        risk_free_rate_series="yield_6_month",
+    )
+    text = risk_free_rate_markdown(metadata)
+    assert "(source other, series yield_6_month) observed 2026-12-10." in text
+    assert "Massive.com" not in text
 
 
 def test_assets_df_numeric_and_sorted_by_return():
