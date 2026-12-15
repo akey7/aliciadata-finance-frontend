@@ -24,7 +24,6 @@ from app import (
     PORTFOLIO_PLOT_SUBTITLE,
     PORTFOLIO_PLOT_TITLE,
     RANDOM_PORTFOLIOS_CAPTION,
-    accuracy_verdict,
     capital_allocation_line,
     metrics_windows_text,
     date_label,
@@ -79,9 +78,12 @@ from app import (
     signed_percent,
 )
 from app import (
+    FORECAST_SKILL_UNPUBLISHED,
     arimax_model_label,
-    arimax_reading_markdown,
-    arimax_summary_markdown,
+    arimax_model_name,
+    arimax_models_markdown,
+    arimax_series_name,
+    forecast_skill_markdown,
     regressors_text,
     symbol_label,
 )
@@ -101,6 +103,7 @@ from data_loading import (
     PortfolioPoint,
     RandomPortfolioStats,
     XYData,
+    forecast_skill_rows,
 )
 
 RISK_FREE_RATE = 4.04
@@ -499,6 +502,31 @@ def test_long_df_adds_arimax_series_with_its_own_orders():
     assert arima["Model"].iloc[0].startswith("ARIMA(1, 1, 1) on log prices")
 
 
+def test_long_df_plots_only_the_selected_arimax_model():
+    # Contract v58: another model's columns, by exact name.
+    app = object.__new__(FSFinance)
+    forecasts = forecasts_with_arimax()
+    forecasts["GLD_arimax_vix"] = [310.0, 311.0, 312.0]
+    forecasts["GLD_arimax_vix_p"] = pd.array([1, 1, 1], dtype="Int64")
+    forecasts["GLD_arimax_vix_d"] = pd.array([1, 1, 1], dtype="Int64")
+    forecasts["GLD_arimax_vix_q"] = pd.array([1, 1, 1], dtype="Int64")
+    df = app.long_df(forecasts, "GLD", "arimax_vix", "GLD (ARIMAX forecast, I:VIX)")
+    series = set(df["Series"])
+    assert "GLD (ARIMAX forecast, I:VIX)" in series
+    # The S&P 500 model is not plotted, and no column is called "Actual"
+    # by mistake.
+    assert "GLD (ARIMAX forecast)" not in series
+    assert series == {
+        "GLD (Actual)",
+        "GLD (ARIMA forecast)",
+        "GLD (ARIMAX forecast, I:VIX)",
+        "GLD (Naive forecast)",
+    }
+    vix = df[df["Series"] == "GLD (ARIMAX forecast, I:VIX)"]
+    assert len(vix) == 3
+    assert vix["Model"].iloc[0].startswith("ARIMAX(1, 1, 1) on log prices")
+
+
 def test_friendly_col_name_tells_arimax_from_arima():
     app = object.__new__(FSFinance)
     assert app.friendly_col_name("GLD_arima") == "GLD (ARIMA forecast)"
@@ -530,24 +558,35 @@ def test_regressors_text_reads_every_field():
     )
 
 
-def arimax_forecasts_metadata(variables=None, target_trading_days=250):
+def arimax_forecasts_metadata(models=None, target_trading_days=250):
     """Stand-in for ForecastsMetadata with only what the ARIMAX text reads."""
     return SimpleNamespace(
-        arimax_exogenous_variables=variables,
+        arimax_models=models or {},
         target_trading_days=target_trading_days,
     )
 
 
-def test_arimax_reading_fills_regressors_and_days():
-    text = arimax_reading_markdown(arimax_forecasts_metadata([spx()]))
-    assert text.startswith("### Reading the ARIMAX comparisons")
+def v58_models():
+    """The three v58 ARIMAX models, one exogenous variable each."""
+    return {
+        "arimax": [spx()],
+        "arimax_vix": [spx(symbol="I:VIX", transform="log_level")],
+        "arimax_yield3m": [spx(lag=2, symbol="yield_3_month", transform="difference")],
+    }
+
+
+def test_arimax_models_lists_each_model_and_says_what_to_expect():
+    text = arimax_models_markdown(arimax_forecasts_metadata(v58_models()))
+    assert text.startswith("### ARIMAX models")
+    assert "- **I:SPX:** the previous trading day's log return of I:SPX." in text
+    assert "- **I:VIX:** the previous trading day's log level of I:VIX." in text
     assert (
-        "ARIMAX adds the previous trading day's log return of I:SPX as a regressor."
+        "- **yield_3_month:** the difference of yield_3_month from 2 trading days "
+        "earlier."
     ) in text
-    assert "during these 250 trading days" in text
-    assert "Values near 1 are expected" in text
-    assert "does not show that either model is better" in text
-    # Nothing hard-coded about the regressor, and no second disclaimer.
+    assert "do not show that one model is better" in text
+    assert "exactly the same days" in text
+    # Nothing hard-coded about the regressors, and no second disclaimer.
     assert "S&P" not in text
     assert DISCLAIMER_MD not in text
     assert "investment advice" not in text.lower()
@@ -569,21 +608,36 @@ def test_regressors_text_names_each_regressor_it_can():
     )
 
 
-def test_arimax_reading_names_the_regressor_from_ticker_names():
-    text = arimax_reading_markdown(arimax_forecasts_metadata([spx()]), SPX_NAMES)
+def test_arimax_models_names_the_regressor_from_ticker_names():
+    text = arimax_models_markdown(
+        arimax_forecasts_metadata({"arimax": [spx()]}), SPX_NAMES
+    )
     assert (
-        "ARIMAX adds the previous trading day's log return of I:SPX "
-        "(Standard & Poor's 500 (indices)) as a regressor."
+        "- **I:SPX (Standard & Poor's 500 (indices)):** the previous trading day's "
+        "log return of I:SPX (Standard & Poor's 500 (indices))."
     ) in text
 
 
-def test_arimax_reading_absent_before_v55():
-    assert arimax_reading_markdown(arimax_forecasts_metadata(None)) == ""
-    assert arimax_reading_markdown(None) == ""
+def test_arimax_models_absent_before_v55():
+    assert arimax_models_markdown(arimax_forecasts_metadata()) == ""
+    assert arimax_models_markdown(None) == ""
+    # A model whose regressors could not be read is not listed.
+    assert arimax_models_markdown(arimax_forecasts_metadata({"arimax": []})) == ""
 
 
-def ticker_metrics(arimax=None):
-    """Build a ticker's metrics, optionally with a v55 ARIMAX block."""
+def test_arimax_model_name_and_series_name():
+    assert arimax_model_name([spx()], SPX_NAMES) == (
+        "I:SPX (Standard & Poor's 500 (indices))"
+    )
+    assert arimax_model_name([]) == "ARIMAX"
+    assert arimax_series_name("GLD", [spx(symbol="I:VIX")]) == (
+        "GLD (ARIMAX forecast, I:VIX)"
+    )
+    assert arimax_series_name("GLD", []) == "GLD (ARIMAX forecast)"
+
+
+def ticker_metrics(arimax_models=None):
+    """Build a ticker's metrics, optionally with ARIMAX model blocks."""
     return TickerMetrics(
         n_evaluated=250,
         evaluation_start_date="2025-11-04",
@@ -592,55 +646,101 @@ def ticker_metrics(arimax=None):
         naive=ModelMetrics(rmse=1.58, mae=1.25, mape=1.37),
         relative_mae=0.968,
         skill=0.032,
-        arimax=arimax,
+        arimax_models=arimax_models or {},
     )
 
 
-def test_arimax_summary_reads_both_comparisons():
-    arimax = ArimaxMetrics(
-        metrics=ModelMetrics(rmse=1.53, mae=1.22, mape=1.33),
-        n_evaluated=248,
+def vix_metrics(n_evaluated=248):
+    """An ARIMAX block (v58 `arimax_vix`) with its own scored days."""
+    return ArimaxMetrics(
+        metrics=ModelMetrics(
+            rmse=1.53, mae=1.22, mape=1.33, directional_accuracy=0.54, n_directional=240
+        ),
+        n_evaluated=n_evaluated,
         vs_naive=Comparison(relative_mae=0.976, skill=0.024),
         vs_arima=Comparison(relative_mae=1.004, skill=-0.004),
     )
-    text = arimax_summary_markdown(ticker_metrics(arimax))
-    assert text.startswith("### ARIMAX vs. naive and ARIMA")
-    assert "**Relative MAE (ARIMAX ÷ naive):** 0.976" in text
-    assert "**Skill vs. naive:** 0.024" in text
-    # The published ratio, not 1.22 / 1.21.
-    assert "**Relative MAE (ARIMAX ÷ ARIMA):** 1.004" in text
-    assert "**Skill vs. ARIMA:** -0.004" in text
-    assert "Scored on 248 trading days." in text
-    # No verdict either way.
-    assert "smaller" not in text and "larger" not in text and "better" not in text
 
 
-def test_arimax_summary_empty_without_arimax():
-    assert arimax_summary_markdown(ticker_metrics()) == ""
-    assert arimax_summary_markdown(None) == ""
-
-
-@pytest.mark.parametrize("relative_mae", [0.991, 0.995, 1.0, 1.009])
-def test_accuracy_verdict_within_one_percent(relative_mae):
-    assert accuracy_verdict(relative_mae) == (
-        "ARIMA's average error was **within 1%** of the naive forecast's."
+def metrics_metadata(arimax_models=None):
+    """Stand-in for ForecastsMetadata with one ticker, for the table."""
+    return SimpleNamespace(
+        target_trading_days=250,
+        metrics_for=lambda ticker: ticker_metrics(arimax_models),
     )
 
 
-@pytest.mark.parametrize("relative_mae", [0.5, 0.98, 0.99])
-def test_accuracy_verdict_smaller(relative_mae):
-    # 0.99 itself is outside the open band.
-    assert "**smaller**" in accuracy_verdict(relative_mae)
+def test_forecast_metrics_table_adds_the_selected_arimax_model():
+    app = object.__new__(FSFinance)
+    text = app.forecast_metrics_markdown(
+        metrics_metadata({"arimax_vix": vix_metrics()}),
+        None,
+        "GLD",
+        "arimax_vix",
+        "I:VIX",
+    )
+    assert "| | ARIMA | ARIMAX | Naive |" in text
+    assert "| MAE ($/share) | 1.21 | 1.22 | 1.25 |" in text
+    assert "| Directional accuracy | n/a | 54% (240 days) | — |" in text
+    # The model's own days, said because they differ from ARIMA's.
+    assert "ARIMAX is the model on I:VIX, scored on 248 of these days." in text
 
 
-@pytest.mark.parametrize("relative_mae", [1.01, 1.02, 1.5])
-def test_accuracy_verdict_larger(relative_mae):
-    # 1.01 itself is outside the open band.
-    assert "**larger**" in accuracy_verdict(relative_mae)
+def test_forecast_metrics_table_without_arimax_metrics():
+    app = object.__new__(FSFinance)
+    # No block for the selected model (e.g. a date before v55 or v58).
+    text = app.forecast_metrics_markdown(
+        metrics_metadata(), None, "GLD", "arimax_vix", "I:VIX"
+    )
+    assert "| | ARIMA | Naive |" in text
+    assert "ARIMAX" not in text
+    same_days = app.forecast_metrics_markdown(
+        metrics_metadata({"arimax": vix_metrics(250)}), None, "GLD", "arimax", "I:SPX"
+    )
+    assert same_days.endswith("ARIMAX is the model on I:SPX.")
 
 
-def test_accuracy_verdict_missing():
-    assert accuracy_verdict(None).startswith("Not enough scored days")
+def skill_table():
+    """One ticker's rows of a v58 forecast_skill.csv, ARIMA first."""
+    return pd.DataFrame(
+        {
+            "ticker": ["XBI"] * 4,
+            "exogenous_variable": ["n/a", "I:SPX", "I:VIX", "yield_3_month"],
+            "ar_p": pd.array([1, 0, 1, pd.NA], dtype="Int64"),
+            "ma_q": pd.array([0, 0, 0, pd.NA], dtype="Int64"),
+            "order_share": [0.62, 0.71, 0.55, np.nan],
+            "relative_mae": [0.998, 1.004, 0.999, np.nan],
+            "n_evaluated": pd.array([248] * 4, dtype="Int64"),
+        }
+    )
+
+
+def test_forecast_skill_markdown_shows_every_model_as_published():
+    rows = forecast_skill_rows(skill_table(), "xbi")
+    text = forecast_skill_markdown(rows, "XBI", SPX_NAMES)
+    assert text.startswith("### Forecast skill vs. naive")
+    assert "| ARIMA | none | (1, 0) | 62% | 0.998 |" in text
+    assert (
+        "| ARIMAX | I:SPX (Standard & Poor's 500 (indices)) | (0, 0) | 71% | 1.004 |"
+    ) in text
+    assert "| ARIMAX | I:VIX | (1, 0) | 55% | 0.999 |" in text
+    # Empty cells are shown as n/a, not computed.
+    assert "| ARIMAX | yield_3_month | n/a | n/a | n/a |" in text
+    # The contract's wording, with the rows' scored days.
+    assert "over the same 248 trading days" in text
+    assert "One period of 248 trading days cannot show that one model is better." in text
+    assert "investment advice" not in text.lower()
+
+
+def test_forecast_skill_markdown_without_rows_for_the_ticker():
+    rows = forecast_skill_rows(skill_table(), "GLD")
+    assert forecast_skill_markdown(rows, "GLD").endswith(
+        "No forecast skill rows were published for GLD."
+    )
+
+
+def test_forecast_skill_unpublished_names_the_contract_version():
+    assert "v58" in FORECAST_SKILL_UNPUBLISHED
 
 
 def test_order_selection_text_with_tie_break():
@@ -1404,7 +1504,11 @@ def cache_only_app(loaded):
     fsf._cache_lock = threading.Lock()
 
     def load_date(
-        date, forecasts_metadata_published, backtest_published, ticker_names_published
+        date,
+        forecasts_metadata_published,
+        backtest_published,
+        ticker_names_published,
+        forecast_skill_published,
     ):
         loaded.append(date)
         return SimpleNamespace(date=date, complete=lambda: True)
@@ -1416,7 +1520,7 @@ def cache_only_app(loaded):
 def test_date_cache_keeps_at_most_max_cached_dates():
     loaded = []
     fsf = cache_only_app(loaded)
-    etags = ("m", "f", None, None, None, None)
+    etags = ("m", "f", None, None, None, None, None)
     dates = [f"2026-01-{day:02d}" for day in range(1, MAX_CACHED_DATES + 2)]
     for date in dates:
         fsf.date_data(date, etags)
@@ -1430,7 +1534,7 @@ def test_date_cache_keeps_at_most_max_cached_dates():
 def test_date_cache_reuse_makes_a_date_most_recent():
     loaded = []
     fsf = cache_only_app(loaded)
-    etags = ("m", "f", None, None, None, None)
+    etags = ("m", "f", None, None, None, None, None)
     dates = [f"2026-01-{day:02d}" for day in range(1, MAX_CACHED_DATES + 1)]
     for date in dates:
         fsf.date_data(date, etags)
@@ -1445,17 +1549,33 @@ def test_date_cache_reuse_makes_a_date_most_recent():
 def test_date_cache_reloads_a_date_whose_files_changed():
     loaded = []
     fsf = cache_only_app(loaded)
-    fsf.date_data("2026-01-02", ("m1", "f", None, None, None, None))
-    fsf.date_data("2026-01-02", ("m2", "f", None, None, None, None))
+    fsf.date_data("2026-01-02", ("m1", "f", None, None, None, None, None))
+    fsf.date_data("2026-01-02", ("m2", "f", None, None, None, None, None))
     assert loaded == ["2026-01-02", "2026-01-02"]
 
 
 def test_date_cache_reloads_a_date_whose_ticker_names_appeared():
     loaded = []
     fsf = cache_only_app(loaded)
-    fsf.date_data("2026-01-02", ("m", "f", None, None, None, None))
-    fsf.date_data("2026-01-02", ("m", "f", None, None, None, "n"))
+    fsf.date_data("2026-01-02", ("m", "f", None, None, None, None, None))
+    fsf.date_data("2026-01-02", ("m", "f", None, None, None, "n", None))
     assert loaded == ["2026-01-02", "2026-01-02"]
+
+
+def test_date_cache_reloads_a_date_whose_forecast_skill_changed():
+    loaded = []
+    fsf = cache_only_app(loaded)
+    fsf.date_data("2026-01-02", ("m", "f", None, None, None, None, None))
+    fsf.date_data("2026-01-02", ("m", "f", None, None, None, None, "s1"))
+    fsf.date_data("2026-01-02", ("m", "f", None, None, None, None, "s2"))
+    assert loaded == ["2026-01-02"] * 3
+
+
+def test_date_data_incomplete_when_published_forecast_skill_failed():
+    assert not date_data(forecast_skill_published=True).complete()
+    assert date_data(
+        forecast_skill_published=True, forecast_skill=pd.DataFrame()
+    ).complete()
 
 
 def test_static_folder_is_the_repo_static_folder():
