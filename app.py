@@ -14,6 +14,7 @@ from matplotlib.figure import Figure
 from s3_downloader import S3ConfigurationError, S3Downloader
 from data_loading import (
     ARIMA_SUFFIX,
+    ARIMAX_KEY,
     ARIMAX_SUFFIX,
     BACKTEST_DAILY_KEY,
     BACKTEST_EQUAL_WEIGHT_WEALTH,
@@ -22,6 +23,8 @@ from data_loading import (
     CONTRACT_VERSION,
     FORECASTS_KEY,
     FORECASTS_METADATA_KEY,
+    FORECAST_SKILL_ARIMA,
+    FORECAST_SKILL_KEY,
     NAIVE_SUFFIX,
     OPTIMIZATION_METADATA_KEY,
     ORDER_SUFFIXES,
@@ -35,14 +38,17 @@ from data_loading import (
     XYData,
     arima_orders,
     arimax_column,
+    arimax_model_keys,
     arimax_orders,
     available_dates,
     clean_weights,
     final_optimization_agrees,
     folder_date_warnings,
+    forecast_skill_rows,
     forecast_tickers,
     load_backtest_daily,
     load_backtest_metadata,
+    load_forecast_skill,
     load_forecasts,
     load_forecasts_metadata,
     load_optimization_metadata,
@@ -103,6 +109,10 @@ TICKER_NAMES_UNPUBLISHED = (
     "Ticker names are not available for this date. The backend publishes "
     "them from interface contract v56 on."
 )
+FORECAST_SKILL_UNPUBLISHED = (
+    "The forecast skill table is not available for this date. The backend "
+    "publishes it from interface contract v58 on."
+)
 
 # Time series plot: one fixed color per series (Okabe-Ito, colorblind-safe).
 ACTUAL_COLOR = "#0072B2"
@@ -111,18 +121,11 @@ NAIVE_COLOR = "#999999"
 # Okabe-Ito bluish green, distinct from the other three for color-blind
 # viewers.
 ARIMAX_COLOR = "#009E73"
-# Height of the time series plot in pixels, chosen to roughly match the
-# column beside it (ticker, accuracy table, and summary panel) at typical
-# desktop widths. Gradio plots take a fixed height, so it cannot stretch to
-# that column; the column grows taller when narrow windows wrap its text.
+# Height of the time series plot in pixels, chosen to read well on its own
+# full-width row at typical desktop widths.
 TIMESERIES_PLOT_HEIGHT = 660
 ACTUAL_TOOLTIP = "Actual adjusted close"
 NAIVE_TOOLTIP = "Naive: the most recent observed close"
-# Relative MAE strictly inside this band is reported as "within 1%" of the
-# naive forecast instead of smaller or larger. If you change it, also change
-# "within 1%" in accuracy_verdict().
-TIED_RELATIVE_MAE_LOW = 0.990
-TIED_RELATIVE_MAE_HIGH = 1.010
 
 # Portfolio optimization plot: the contract's suggested wording (v33), with
 # the subtitle broken onto two lines at the semicolon. The contract calls the
@@ -217,7 +220,8 @@ class DateData:
     The two back test files are optional (contract v36+) in the same way:
     backtest_published says whether the listing showed either of them.
     ticker_names.yml is optional (contract v56+) in the same way:
-    ticker_names_published says whether the listing showed it.
+    ticker_names_published says whether the listing showed it, and
+    forecast_skill.csv (contract v58+) too: forecast_skill_published.
     """
 
     date: str
@@ -238,12 +242,15 @@ class DateData:
     ticker_names: dict[str, str] | None = None
     ticker_names_error: str | None = None
     ticker_names_published: bool = False
+    forecast_skill: pd.DataFrame | None = None
+    forecast_skill_error: str | None = None
+    forecast_skill_published: bool = False
 
     def complete(self):
         """
         Return True if every file the date folder has loaded without
         errors. A date without the optional forecasts metadata, back test,
-        or ticker names files can still be complete.
+        ticker names, or forecast skill files can still be complete.
         """
         return (
             self.metadata is not None
@@ -255,6 +262,7 @@ class DateData:
                 or (self.backtest_daily is not None and self.backtest_metadata is not None)
             )
             and (self.ticker_names is not None or not self.ticker_names_published)
+            and (self.forecast_skill is not None or not self.forecast_skill_published)
         )
 
 
@@ -340,7 +348,7 @@ def symbol_label(symbol, ticker_names=None):
 def regressors_text(exogenous_variables, ticker_names=None):
     """
     Describe the ARIMAX regressors in words, from
-    `models.arimax.exogenous_variables`. Built from the fields the
+    `models.<model_key>.exogenous_variables`. Built from the fields the
     backend publishes (symbol, transform, lag), so nothing is assumed
     about which series they are: e.g. "the previous trading day's log
     return of I:SPX". Each symbol is followed by its full name when the
@@ -375,15 +383,95 @@ def regressors_text(exogenous_variables, ticker_names=None):
     return ", ".join(parts[:-1]) + f" and {parts[-1]}"
 
 
-def arimax_reading_markdown(forecasts_metadata, ticker_names=None):
+def arimax_regressors(forecasts_metadata, model_key):
     """
-    Generate the "Reading the ARIMAX comparisons" part of the methods
-    accordion: the contract's suggested wording near the ARIMAX metrics
-    (v55), with the number of scored days and the regressors filled in from
-    the metadata, then its note on reading the comparisons: values near 1
-    are expected, and differences of a few percent over one window are
-    noise, so neither model is presented as better. The investment-advice
-    disclaimer is not repeated here.
+    Return the regressors of one ARIMAX model, from
+    `models.<model_key>.exogenous_variables` of the date's forecasts
+    metadata (contract v55; one model per exogenous variable since v58).
+
+    Parameters
+    ----------
+    forecasts_metadata : ForecastsMetadata | None
+        Loaded forecasts metadata, if available.
+
+    model_key : str
+        The ARIMAX model's key, e.g. "arimax" or "arimax_vix".
+
+    Returns
+    -------
+    list[ExogenousVariable]
+        The model's regressors; empty when the metadata does not describe
+        them (no metadata, or a date before v55).
+    """
+    if forecasts_metadata is None:
+        return []
+    return forecasts_metadata.arimax_models.get(model_key, [])
+
+
+def arimax_model_name(variables, ticker_names=None):
+    """
+    Name an ARIMAX model by its exogenous variables, for the ARIMAX model
+    dropdown: each symbol followed by its full name when the date's ticker
+    names (contract v56) have one, e.g. "I:VIX (CBOE Volatility Index
+    (indices))". The symbols are the backend's, never hard-coded.
+
+    Parameters
+    ----------
+    variables : list[ExogenousVariable]
+        The model's regressors (empty when not described).
+
+    ticker_names : dict[str, str] | None
+        Symbol -> full name, or None if the date has no names.
+
+    Returns
+    -------
+    str
+        The regressors' labels joined with " and ", or "ARIMAX" when the
+        date does not describe them (a v54 date without metadata).
+    """
+    if not variables:
+        return "ARIMAX"
+    return " and ".join(symbol_label(v.symbol, ticker_names) for v in variables)
+
+
+def arimax_series_name(ticker, variables):
+    """
+    Name the ARIMAX series in the time series plot's legend, with the
+    model's exogenous variables by symbol only (short enough for the
+    legend), e.g. "GLD (ARIMAX forecast, I:VIX)". The dropdown above the
+    plot gives the full names.
+
+    Parameters
+    ----------
+    ticker : str
+        The ticker.
+
+    variables : list[ExogenousVariable]
+        The plotted model's regressors (empty when not described).
+
+    Returns
+    -------
+    str
+        The series name, or "GLD (ARIMAX forecast)" when the regressors are
+        not described.
+    """
+    if not variables:
+        return f"{ticker} (ARIMAX forecast)"
+    symbols = ", ".join(v.symbol for v in variables)
+    return f"{ticker} (ARIMAX forecast, {symbols})"
+
+
+def arimax_models_markdown(forecasts_metadata, ticker_names=None):
+    """
+    Generate the "ARIMAX models" part of the methods accordion: one line
+    per ARIMAX model (contract v58: one model per exogenous variable) naming
+    the variable, its transform, and its lag from the metadata, then the
+    contract's note on what to expect: accuracy close to ARIMA's and the
+    naive forecast's, with differences between models over one window
+    within the noise, so no model is presented as better. It also says that
+    the forecast skill table compares every model on the same days, while
+    the accuracy table's ARIMAX column uses the selected model's own days.
+    The investment-advice disclaimer is not repeated here.
 
     Parameters
     ----------
@@ -400,69 +488,102 @@ def arimax_reading_markdown(forecasts_metadata, ticker_names=None):
         A `###` heading and its text, or an empty string when the date has
         no ARIMAX model description (before contract v55).
     """
-    if forecasts_metadata is None or not forecasts_metadata.arimax_exogenous_variables:
+    if forecasts_metadata is None:
         return ""
-    variables = forecasts_metadata.arimax_exogenous_variables
-    noun = "a regressor" if len(variables) == 1 else "regressors"
-    n = forecasts_metadata.target_trading_days
-    return os.linesep.join(
-        [
-            "### Reading the ARIMAX comparisons",
-            f"ARIMAX adds {regressors_text(variables, ticker_names)} as {noun}. "
-            "Relative MAE "
-            "against ARIMA below 1 means the regressors helped over ARIMA alone "
-            f"during these {n} trading days; values close to 1 mean they made "
-            "little difference. Values near 1 are expected, because past values of "
-            "the regressors usually say little about the next day's return. A "
-            "difference of "
-            "a few percent from 1 over this one window is within the noise of the "
-            "sample, so it does not show that either model is better. All three "
-            "models are compared on the days ARIMAX was scored, which can be "
-            "fewer than ARIMA's if a regressor value was missing.",
-        ]
-    )
+    described = {
+        key: variables
+        for key, variables in forecasts_metadata.arimax_models.items()
+        if variables
+    }
+    if not described:
+        return ""
+    lines = [
+        "### ARIMAX models",
+        "Each ARIMAX model adds exogenous variables to the ticker's own past "
+        "returns as regressors; choose which model to plot with the ARIMAX model "
+        "selector above the plot:",
+        "",
+    ]
+    for variables in described.values():
+        lines.append(
+            f"- **{arimax_model_name(variables, ticker_names)}:** "
+            f"{regressors_text(variables, ticker_names)}."
+        )
+    lines += [
+        "",
+        "Expect every model's accuracy to be close to ARIMA's and the naive "
+        "forecast's, because the previous day's value of each variable usually "
+        "says little about the next day's return. Differences of a few percent "
+        "between models over this one window are within the noise of the "
+        "sample, so they do not show that one model is better. The forecast "
+        "skill table compares all models of a ticker on exactly the same days; "
+        "the ARIMAX column of the accuracy table uses the selected model's own "
+        "scored days, which can be fewer if a variable's value was missing.",
+    ]
+    return os.linesep.join(lines)
 
 
-def arimax_summary_markdown(ticker_metrics):
+def forecast_skill_markdown(rows, ticker, ticker_names=None):
     """
-    Generate the gray "ARIMAX vs. naive and ARIMA" panel: ARIMAX's relative
-    MAE and skill against the naive forecast and against ARIMA, read from
-    the backend's `vs_naive` and `vs_arima` (contract v55) and never
-    computed here (in particular not as arimax.mae / arima.mae, which can
-    cover different days). It states how many days ARIMAX was scored on,
-    and gives no verdict, because differences near 1 over one window are
-    noise.
+    Generate the gray forecast skill panel from one ticker's rows of
+    forecast_skill.csv (contract v58): a table with one row per model
+    (ARIMA, then each ARIMAX model, in the file's order) giving its
+    exogenous variable, its most frequent (p, q) order, the share of scored
+    days with that order, and its relative MAE against the naive forecast,
+    followed by the contract's suggested wording with the number of scored
+    days filled in. Every value is shown as published; nothing is computed
+    here, and no model is called better.
 
     Parameters
     ----------
-    ticker_metrics : TickerMetrics | None
-        The ticker's metrics, if any.
+    rows : pd.DataFrame
+        The ticker's rows from data_loading.forecast_skill_rows().
+
+    ticker : str
+        The ticker, for the message when it has no rows.
+
+    ticker_names : dict[str, str] | None
+        Symbol -> full name (contract v56), used to name the exogenous
+        variables; None if the date has no names.
 
     Returns
     -------
     str
-        Markdown, or an empty string when there are no ARIMAX metrics (no
-        metadata, no metrics for the ticker, or a date before v55), so the
-        panel is hidden.
+        Markdown for the panel.
     """
-    if ticker_metrics is None or ticker_metrics.arimax is None:
-        return ""
-    a = ticker_metrics.arimax
-    return os.linesep.join(
-        [
-            "### ARIMAX vs. naive and ARIMA",
-            f"**Relative MAE (ARIMAX ÷ naive):** "
-            f"{format_value(a.vs_naive.relative_mae, '.3f')}  ",
-            f"**Skill vs. naive:** {format_value(a.vs_naive.skill, '.3f')}",
-            "",
-            f"**Relative MAE (ARIMAX ÷ ARIMA):** "
-            f"{format_value(a.vs_arima.relative_mae, '.3f')}  ",
-            f"**Skill vs. ARIMA:** {format_value(a.vs_arima.skill, '.3f')}",
-            "",
-            f"Scored on {format_value(a.n_evaluated, 'd')} trading days. Values "
-            "near 1 (skill near 0) are expected; see below for how to read them.",
-        ]
-    )
+    lines = ["### Forecast skill vs. naive"]
+    if rows.empty:
+        return os.linesep.join(
+            lines + [f"No forecast skill rows were published for {ticker}."]
+        )
+    lines += [
+        "| Model | Exogenous variable | Most frequent (p, q) | Days with that order "
+        "| Relative MAE (model ÷ naive) |",
+        "| --- | --- | ---: | ---: | ---: |",
+    ]
+    for row in rows.itertuples(index=False):
+        is_arima = row.exogenous_variable == FORECAST_SKILL_ARIMA
+        model = "ARIMA" if is_arima else "ARIMAX"
+        variable = "none" if is_arima else symbol_label(row.exogenous_variable, ticker_names)
+        if pd.isna(row.ar_p) or pd.isna(row.ma_q):
+            order = "n/a"
+        else:
+            order = f"({row.ar_p}, {row.ma_q})"
+        share = "n/a" if pd.isna(row.order_share) else f"{row.order_share:.0%}"
+        relative = "n/a" if pd.isna(row.relative_mae) else f"{row.relative_mae:.3f}"
+        lines.append(f"| {model} | {variable} | {order} | {share} | {relative} |")
+    n = int(rows["n_evaluated"].iloc[0])
+    lines += [
+        "",
+        "Each row compares one model's one-day-ahead forecasts with the naive "
+        f"forecast (yesterday's close) over the same {n} trading days. Relative "
+        "MAE below 1 means the model's errors were smaller. ARIMA uses only the "
+        "ticker's own past prices; each ARIMAX model adds one exogenous variable. "
+        "The order shown is the one chosen most often, since the model is refit "
+        f"every day. One period of {n} trading days cannot show that one model is "
+        "better.",
+    ]
+    return os.linesep.join(lines)
 
 
 def training_window_text(training_window_returns):
@@ -524,35 +645,6 @@ def metrics_windows_text(training_window_returns, target_trading_days):
         "trading days, so treat them as indicative. Consecutive forecasts are not "
         "independent, so the effective sample is smaller than the number of days."
     )
-
-
-def accuracy_verdict(relative_mae):
-    """
-    Summarize in words how ARIMA's average error compared with the naive
-    forecast's, from the backend's relative MAE (ARIMA MAE ÷ naive MAE).
-
-    Values strictly between TIED_RELATIVE_MAE_LOW and TIED_RELATIVE_MAE_HIGH
-    (including exactly 1) are reported as ARIMA's average error being
-    within 1% of the naive forecast's, so a tiny difference is not reported
-    as ARIMA winning or losing.
-
-    Parameters
-    ----------
-    relative_mae : float | None
-        The ticker's relative MAE, or None if nothing could be compared.
-
-    Returns
-    -------
-    str
-        One sentence of markdown.
-    """
-    if relative_mae is None:
-        return "Not enough scored days to compare ARIMA with the naive forecast."
-    if TIED_RELATIVE_MAE_LOW < relative_mae < TIED_RELATIVE_MAE_HIGH:
-        return "ARIMA's average error was **within 1%** of the naive forecast's."
-    if relative_mae < 1:
-        return "ARIMA's average error was **smaller** than the naive forecast's."
-    return "ARIMA's average error was **larger** than the naive forecast's."
 
 
 def order_selection_text(forecasts_metadata):
@@ -1885,17 +1977,17 @@ class FSFinance:
         the ETags of their marker files (`optimization_metadata.yml` and
         `all_forecasts.csv`) and of the optional `all_forecasts_metadata.yml`,
         `portfolio_backtest_daily.csv`, `portfolio_backtest_metadata.yml`,
-        and `ticker_names.yml`. Keys whose segment after the folder is not
-        a valid date are ignored.
+        `ticker_names.yml`, and `forecast_skill.csv`. Keys whose segment
+        after the folder is not a valid date are ignored.
 
         Returns
         -------
-        tuple[dict[str, tuple[str, str, str | None, str | None, str | None, str | None]], str | None]
+        tuple[dict[str, tuple[str, str, str | None, str | None, str | None, str | None, str | None]], str | None]
             Available date -> (metadata ETag, forecasts ETag, forecasts
             metadata ETag, back test daily ETag, back test metadata ETag,
-            ticker names ETag, with None for an optional file the date does
-            not have), newest first, and an error message (None if dates
-            were found).
+            ticker names ETag, forecast skill ETag, with None for an
+            optional file the date does not have), newest first, and an
+            error message (None if dates were found).
         """
         if self.downloader is None:
             return {}, "The connection to the data storage could not be set up."
@@ -1924,6 +2016,7 @@ class FSFinance:
                 portfolio_keys.get(f"{date}/{BACKTEST_DAILY_KEY}"),
                 portfolio_keys.get(f"{date}/{BACKTEST_METADATA_KEY}"),
                 portfolio_keys.get(f"{date}/{TICKER_NAMES_KEY}"),
+                forecast_keys.get(f"{date}/{FORECAST_SKILL_KEY}"),
             )
             for date in available_dates(portfolio_keys, forecast_keys)
         }
@@ -1974,11 +2067,15 @@ class FSFinance:
         forecasts_metadata_published,
         backtest_published,
         ticker_names_published=False,
+        forecast_skill_published=False,
     ):
         """
         Download and load the files from one date folder. The optional
-        all_forecasts_metadata.yml, back test, and ticker_names.yml files
-        are downloaded only if the folder listing showed them.
+        all_forecasts_metadata.yml, back test, ticker_names.yml, and
+        forecast_skill.csv files are downloaded only if the folder listing
+        showed them. The forecasts metadata is loaded before
+        all_forecasts.csv, because it names the ARIMAX models whose columns
+        the forecasts loader converts (contract v58).
 
         Parameters
         ----------
@@ -1993,6 +2090,9 @@ class FSFinance:
 
         ticker_names_published : bool
             True if the date folder has ticker_names.yml.
+
+        forecast_skill_published : bool
+            True if the date folder has forecast_skill.csv.
 
         Returns
         -------
@@ -2009,9 +2109,6 @@ class FSFinance:
             OPTIMIZATION_METADATA_KEY,
             load_optimization_metadata,
         )
-        forecasts, forecasts_error = self.fetch_and_load(
-            TIME_SERIES_FOLDER_ENV, date, FORECASTS_KEY, load_forecasts
-        )
         if forecasts_metadata_published:
             forecasts_metadata, forecasts_metadata_error = self.fetch_and_load(
                 TIME_SERIES_FOLDER_ENV,
@@ -2022,6 +2119,20 @@ class FSFinance:
         else:
             forecasts_metadata = None
             forecasts_metadata_error = FORECASTS_METADATA_UNPUBLISHED
+        model_keys = arimax_model_keys(forecasts_metadata)
+        forecasts, forecasts_error = self.fetch_and_load(
+            TIME_SERIES_FOLDER_ENV,
+            date,
+            FORECASTS_KEY,
+            lambda path: load_forecasts(path, model_keys),
+        )
+        if forecast_skill_published:
+            forecast_skill, forecast_skill_error = self.fetch_and_load(
+                TIME_SERIES_FOLDER_ENV, date, FORECAST_SKILL_KEY, load_forecast_skill
+            )
+        else:
+            forecast_skill = None
+            forecast_skill_error = FORECAST_SKILL_UNPUBLISHED
         if backtest_published:
             backtest_daily, backtest_daily_error = self.fetch_and_load(
                 PORTFOLIO_FOLDER_ENV, date, BACKTEST_DAILY_KEY, load_backtest_daily
@@ -2061,6 +2172,9 @@ class FSFinance:
             ticker_names=ticker_names,
             ticker_names_error=ticker_names_error,
             ticker_names_published=ticker_names_published,
+            forecast_skill=forecast_skill,
+            forecast_skill_error=forecast_skill_error,
+            forecast_skill_published=forecast_skill_published,
         )
 
     def date_data(self, date, marker_etags):
@@ -2068,8 +2182,8 @@ class FSFinance:
         Return the data for a date, from the cache when possible.
 
         A cached date is reused only while the ETags of its marker files
-        (and of the optional forecasts metadata, back test, and ticker
-        names files) are
+        (and of the optional forecasts metadata, back test, ticker names,
+        and forecast skill files) are
         unchanged, so a backend re-run of that date is downloaded again. Only
         complete dates are cached, so a failed download is retried on the
         next request. The cache holds at most MAX_CACHED_DATES dates: using
@@ -2083,10 +2197,11 @@ class FSFinance:
         date : str
             Date folder (`YYYY-MM-DD`).
 
-        marker_etags : tuple[str, str, str | None, str | None, str | None, str | None]
+        marker_etags : tuple[str, str, str | None, str | None, str | None, str | None, str | None]
             ETags of the date's optimization metadata, forecasts, forecasts
-            metadata, back test daily file, back test metadata, and ticker
-            names (None for an optional file the date does not have).
+            metadata, back test daily file, back test metadata, ticker
+            names, and forecast skill table (None for an optional file the
+            date does not have).
 
         Returns
         -------
@@ -2105,6 +2220,7 @@ class FSFinance:
                     marker_etags[3] is not None or marker_etags[4] is not None
                 ),
                 ticker_names_published=marker_etags[5] is not None,
+                forecast_skill_published=marker_etags[6] is not None,
             )
             if data.complete():
                 self._cache[date] = (tuple(marker_etags), data)
@@ -2124,7 +2240,7 @@ class FSFinance:
         date : str | None
             Value of the date dropdown.
 
-        markers : dict[str, tuple[str, str, str | None, str | None, str | None, str | None]]
+        markers : dict[str, tuple[str, str, str | None, str | None, str | None, str | None, str | None]]
             Available dates and marker ETags from list_dates().
 
         Returns
@@ -2159,6 +2275,68 @@ class FSFinance:
         tickers = forecast_tickers(forecasts.columns)
         return ticker if ticker in tickers else tickers[0]
 
+    def arimax_choices(self, data, ticker):
+        """
+        List the ARIMAX models a visitor can plot for a ticker: the models
+        the date's forecasts metadata names (contract v58: one per exogenous
+        variable; "arimax" alone for older dates) whose forecast column the
+        ticker has, each labeled by its exogenous variables.
+
+        Parameters
+        ----------
+        data : DateData
+            The selected date's data, with forecasts loaded.
+
+        ticker : str
+            A ticker present in the forecasts.
+
+        Returns
+        -------
+        list[tuple[str, str]]
+            (label, model key) pairs for the dropdown, "arimax" first; empty
+            when the ticker has no ARIMAX forecasts (dates before v54).
+        """
+        return [
+            (
+                arimax_model_name(
+                    arimax_regressors(data.forecasts_metadata, key), data.ticker_names
+                ),
+                key,
+            )
+            for key in arimax_model_keys(data.forecasts_metadata)
+            if arimax_column(data.forecasts, ticker, key) is not None
+        ]
+
+    def resolve_arimax_model(self, data, ticker, model_key):
+        """
+        Return the ARIMAX model to show for a ticker: the visitor's choice if
+        the ticker has it, otherwise "arimax" (the S&P 500 model, since
+        contract v54) if it has that, otherwise the first model it has.
+        Model sets can differ between dates and tickers.
+
+        Parameters
+        ----------
+        data : DateData
+            The selected date's data, with forecasts loaded.
+
+        ticker : str
+            A ticker present in the forecasts.
+
+        model_key : str | None
+            Value of the ARIMAX model dropdown.
+
+        Returns
+        -------
+        str | None
+            A model key, or None when the ticker has no ARIMAX forecasts.
+        """
+        keys = [key for _, key in self.arimax_choices(data, ticker)]
+        if model_key in keys:
+            return model_key
+        if ARIMAX_KEY in keys:
+            return ARIMAX_KEY
+        return keys[0] if keys else None
+
     def friendly_col_name(self, col_name):
         """
         Return a user-friendly version of a column name specifying
@@ -2185,14 +2363,15 @@ class FSFinance:
         else:
             return f"{col_name} (Actual)"
 
-    def long_df(self, forecasts, ticker):
+    def long_df(self, forecasts, ticker, arimax_model=ARIMAX_KEY, arimax_name=None):
         """
         Isolate actual, ARIMA-forecast, ARIMAX-forecast, and naive-forecast
         adjusted close prices of a ticker and pivot them from the wide
         dataframe into a long format suitable for visualization with
         gr.LinePlot(). The naive series is included only when the date
         folder has it (contract v19+), and the ARIMAX series likewise
-        (v54+).
+        (v54+). Only one ARIMAX model is included, the one selected
+        (contract v58 has one per exogenous variable).
 
         Empty values are dropped: actual prices on the live forecast row,
         and ARIMA or ARIMAX forecasts after a missing close (contract v20)
@@ -2213,6 +2392,14 @@ class FSFinance:
         ticker : str
             The ticker to be plotted.
 
+        arimax_model : str | None
+            Key of the ARIMAX model to plot; "arimax" by default, None for
+            no ARIMAX series.
+
+        arimax_name : str | None
+            Series name of the ARIMAX forecast (see arimax_series_name);
+            "<ticker> (ARIMAX forecast)" when None.
+
         Returns
         -------
         pd.DataFrame
@@ -2221,7 +2408,9 @@ class FSFinance:
             "Trading day".
         """
         arima_col = f"{ticker}{ARIMA_SUFFIX}"
-        arimax_col = arimax_column(forecasts, ticker)
+        arimax_col = (
+            arimax_column(forecasts, ticker, arimax_model) if arimax_model else None
+        )
         naive_col = naive_column(forecasts, ticker)
         value_columns = (
             [ticker, arima_col]
@@ -2233,7 +2422,7 @@ class FSFinance:
             [arima_model_label(p, d, q) for p, d, q in orders.itertuples(index=False)],
             index=orders.index,
         )
-        x_orders = arimax_orders(forecasts, ticker)
+        x_orders = arimax_orders(forecasts, ticker, arimax_model or ARIMAX_KEY)
         arimax_labels = pd.Series(
             [
                 arimax_model_label(p, d, q)
@@ -2262,7 +2451,16 @@ class FSFinance:
             ],
             default=ACTUAL_TOOLTIP,
         )
-        select_df["Series"] = select_df["Series"].apply(self.friendly_col_name)
+        # Named by column, not by suffix: another ARIMAX model's column
+        # (e.g. "T_arimax_vix", contract v58) has no suffix of its own.
+        names = {
+            column: self.friendly_col_name(column)
+            for column in value_columns
+            if column != arimax_col
+        }
+        if arimax_col:
+            names[arimax_col] = arimax_name or f"{ticker} (ARIMAX forecast)"
+        select_df["Series"] = select_df["Series"].map(names)
         select_df["Adjusted Close ($)"] = select_df["Adjusted Close ($)"].round(2)
         select_df["Trading day"] = (
             select_df["pred_date"].dt.strftime("%Y-%m-%d").map(date_label)
@@ -2270,14 +2468,14 @@ class FSFinance:
         select_df["pred_date"] = noon_timestamps(select_df["pred_date"])
         return select_df.rename(columns={"pred_date": "Date"})
 
-    def timeseries_plot(self, forecasts, ticker):
+    def timeseries_plot(self, forecasts, ticker, arimax_model=ARIMAX_KEY, arimax_name=None):
         """
-        Create a gr.LinePlot() with actual prices and ARIMA, ARIMAX (when
-        the date has it, contract v54+), and naive forecasts for a ticker.
-        Each series has a fixed color, and hovering
+        Create a gr.LinePlot() with actual prices and ARIMA, ARIMAX (the
+        selected model, when the date has it, contract v54+), and naive
+        forecasts for a ticker. Each series has a fixed color, and hovering
         a point shows the model behind it. The app calls this inside a
         gr.render() function so the plot is rebuilt from scratch whenever
-        the selected date or ticker changes.
+        the selected date, ticker, or ARIMAX model changes.
 
         Parameters
         ----------
@@ -2287,18 +2485,25 @@ class FSFinance:
         ticker : str
             The ticker to be plotted.
 
+        arimax_model : str | None
+            Key of the ARIMAX model to plot, None for none.
+
+        arimax_name : str | None
+            Series name of the ARIMAX forecast (see arimax_series_name).
+
         Returns
         -------
         gr.LinePlot
             An interactive LinePlot with ticker information.
         """
-        long_df = self.long_df(forecasts, ticker)
+        arimax_name = arimax_name or f"{ticker} (ARIMAX forecast)"
+        long_df = self.long_df(forecasts, ticker, arimax_model, arimax_name)
         min_value = float(0.9 * long_df["Adjusted Close ($)"].min())
         max_value = float(1.1 * long_df["Adjusted Close ($)"].max())
         colors = {
             self.friendly_col_name(ticker): ACTUAL_COLOR,
             self.friendly_col_name(f"{ticker}{ARIMA_SUFFIX}"): ARIMA_COLOR,
-            self.friendly_col_name(f"{ticker}{ARIMAX_SUFFIX}"): ARIMAX_COLOR,
+            arimax_name: ARIMAX_COLOR,
             self.friendly_col_name(f"{ticker}{NAIVE_SUFFIX}"): NAIVE_COLOR,
         }
         # Only series present in the data, so the legend never lists a
@@ -2477,18 +2682,25 @@ class FSFinance:
         lines += [f"- {warning}" for warning in warnings]
         return os.linesep.join(lines)
 
-    def forecast_metrics_markdown(self, forecasts_metadata, unavailable_text, ticker):
+    def forecast_metrics_markdown(
+        self,
+        forecasts_metadata,
+        unavailable_text,
+        ticker,
+        arimax_model=None,
+        arimax_label=None,
+    ):
         """
-        Generate markdown of a ticker's forecast accuracy from
-        all_forecasts_metadata.yml, in two parts: a table of RMSE, MAE, and
-        MAPE for the ARIMA and naive forecasts and ARIMA directional
-        accuracy, shown beside the plot, and a summary of relative MAE,
-        skill, and what they mean, shown in a gray panel under the table
-        and ending with a pointer to the methods accordion below the row. How to
-        read the metrics (metrics_note_markdown) is in that accordion, to
-        keep the panel short. Nothing is computed here;
-        the backend publishes every metric so all surfaces report the same
-        numbers.
+        Generate the table of a ticker's forecast accuracy from
+        all_forecasts_metadata.yml, shown beside the rolling estimation
+        diagram: RMSE, MAE, MAPE, and directional accuracy for ARIMA, the
+        selected ARIMAX model (when the metadata scores it: contract v55
+        for `arimax`, v58 for the others), and the naive forecast. The ARIMAX
+        column covers that model's own scored days, which the text says when
+        they differ from ARIMA's. How to read the metrics
+        (metrics_note_markdown) is in the methods accordion below the plot.
+        Nothing is computed here; the backend publishes every metric so all
+        surfaces report the same numbers.
 
         Parameters
         ----------
@@ -2501,53 +2713,76 @@ class FSFinance:
         ticker : str
             The ticker.
 
+        arimax_model : str | None
+            Key of the selected ARIMAX model, None for none.
+
+        arimax_label : str | None
+            The selected model's name (see arimax_model_name).
+
         Returns
         -------
-        tuple[str, str]
-            Markdown for the table beside the plot and for the summary
-            panel (empty when there are no metrics).
+        str
+            Markdown for the table.
         """
         lines = ["### Forecast accuracy"]
         if forecasts_metadata is None:
-            return os.linesep.join(lines + [unavailable_text or ""]), ""
+            return os.linesep.join(lines + [unavailable_text or ""])
         m = forecasts_metadata.metrics_for(ticker)
         if m is None:
-            message = f"No accuracy metrics were published for {ticker}."
-            return os.linesep.join(lines + [message]), ""
-        if m.arima.directional_accuracy is None:
-            direction = "n/a"
-        else:
-            direction = (
-                f"{m.arima.directional_accuracy:.0%} "
-                f"({format_value(m.arima.n_directional, 'd')} days)"
+            return os.linesep.join(
+                lines + [f"No accuracy metrics were published for {ticker}."]
             )
-        verdict = accuracy_verdict(m.relative_mae)
+        x = m.arimax_models.get(arimax_model) if arimax_model else None
+
+        def direction(metrics):
+            if metrics.directional_accuracy is None:
+                return "n/a"
+            return (
+                f"{metrics.directional_accuracy:.0%} "
+                f"({format_value(metrics.n_directional, 'd')} days)"
+            )
+
+        def row(label, arima_value, arimax_value, naive_value):
+            cells = [arima_value] + ([arimax_value] if x else []) + [naive_value]
+            # The header row's first cell is empty: "| | ARIMA | ...".
+            first = f"| {label} |" if label else "| |"
+            return f"{first} " + " | ".join(cells) + " |"
+
         lines += [
             f"Scored on {format_value(m.n_evaluated, 'd')} of "
             f"{forecasts_metadata.target_trading_days} trading days "
             f"({m.evaluation_start_date or 'n/a'} to {m.evaluation_end_date or 'n/a'}).",
             "",
-            "| | ARIMA | Naive |",
-            "| --- | ---: | ---: |",
-            f"| RMSE ($/share) | {format_value(m.arima.rmse, '.2f')} "
-            f"| {format_value(m.naive.rmse, '.2f')} |",
-            f"| MAE ($/share) | {format_value(m.arima.mae, '.2f')} "
-            f"| {format_value(m.naive.mae, '.2f')} |",
-            f"| MAPE (%) | {format_value(m.arima.mape, '.2f')} "
-            f"| {format_value(m.naive.mape, '.2f')} |",
-            f"| Directional accuracy | {direction} | — |",
+            row("", "ARIMA", "ARIMAX", "Naive"),
+            row("---", "---:", "---:", "---:"),
         ]
-        summary = [
-            "### ARIMA vs. naive",
-            f"**Relative MAE (ARIMA ÷ naive):** {format_value(m.relative_mae, '.3f')}  ",
-            f"**Skill (1 − relative MAE):** {format_value(m.skill, '.3f')}",
-            "",
-            verdict,
-            "",
-            "Click below for a full explanation of training and evaluation of "
-            "the ARIMA and naive forecasts.",
-        ]
-        return os.linesep.join(lines), os.linesep.join(summary)
+        for label, metric in (
+            ("RMSE ($/share)", "rmse"),
+            ("MAE ($/share)", "mae"),
+            ("MAPE (%)", "mape"),
+        ):
+            lines.append(
+                row(
+                    label,
+                    format_value(getattr(m.arima, metric), ".2f"),
+                    format_value(getattr(x.metrics, metric), ".2f") if x else "",
+                    format_value(getattr(m.naive, metric), ".2f"),
+                )
+            )
+        lines.append(
+            row(
+                "Directional accuracy",
+                direction(m.arima),
+                direction(x.metrics) if x else "",
+                "—",
+            )
+        )
+        if x:
+            note = f"ARIMAX is the model on {arimax_label or 'its exogenous variables'}"
+            if x.n_evaluated is not None and x.n_evaluated != m.n_evaluated:
+                note += f", scored on {x.n_evaluated} of these days"
+            lines += ["", note + "."]
+        return os.linesep.join(lines)
 
     def metrics_note_markdown(self, forecasts_metadata):
         """
@@ -2574,11 +2809,11 @@ class FSFinance:
         return (
             "Accuracy over the last "
             f"{days} trading days, comparing each forecast with the actual close. "
-            "Relative MAE below 1 (skill above 0) means ARIMA's errors were smaller "
-            "than the naive forecast's. RMSE and MAE are in dollars per share; MAPE "
+            "Relative MAE below 1 means a model's errors were smaller than the "
+            "naive forecast's. RMSE and MAE are in dollars per share; MAPE "
             "is in percent and can be compared across tickers. Directional accuracy "
-            "is the share of days on which ARIMA predicted the direction of the move "
-            "correctly; the naive forecast predicts no move, so it has none. "
+            "is the share of days on which a model predicted the direction of the "
+            "move correctly; the naive forecast predicts no move, so it has none. "
             + metrics_windows_text(forecasts_metadata.training_window_returns, days)
         )
 
@@ -2592,8 +2827,9 @@ class FSFinance:
         the forecasts are made, why d = 1, and the naive baseline. Parts
         about model orders, ARIMAX (contract v54), and the naive forecast
         appear only when the date folder has those columns, and the
-        "Reading the ARIMAX comparisons" part (arimax_reading_markdown) only
-        when the metadata describes the ARIMAX model (v55).
+        "ARIMAX models" part (arimax_models_markdown) only when the metadata
+        describes the ARIMAX models (v55; one per exogenous variable since
+        v58).
 
         Parameters
         ----------
@@ -2619,9 +2855,13 @@ class FSFinance:
         has_naive = any(
             str(column).endswith(NAIVE_SUFFIX) for column in forecasts.columns
         )
-        # Exact suffix (contract v54): "T_arimax" columns only.
+        # Exact column names of the models the metadata names (contract
+        # v54, v58), never other columns that happen to contain "arimax".
+        columns = {str(column) for column in forecasts.columns}
         has_arimax = any(
-            str(column).endswith(ARIMAX_SUFFIX) for column in forecasts.columns
+            f"{ticker}_{key}" in columns
+            for key in arimax_model_keys(forecasts_metadata)
+            for ticker in forecast_tickers(forecasts.columns)
         )
         window = training_window_text(
             forecasts_metadata.training_window_returns
@@ -2639,12 +2879,13 @@ class FSFinance:
             how += f" {selection}"
         if has_arimax:
             how += (
-                " An ARIMAX model is fit on the same window: a regression of the "
-                "daily log return on lagged exogenous variables, with ARMA(p, q) "
-                "errors, made from the same closes as the ARIMA forecast. Its orders "
-                "are chosen the same way, except that (0, 0), a regression with no "
-                "ARMA terms, is also a candidate. Its forecast is skipped when a "
-                "regressor value it needs is missing."
+                " ARIMAX models are fit on the same window: each is a regression of "
+                "the daily log return on lagged exogenous variables, with ARMA(p, q) "
+                "errors, made from the same closes as the ARIMA forecast. Their "
+                "orders are chosen the same way, except that (0, 0), a regression "
+                "with no ARMA terms, is also a candidate. A forecast is skipped when "
+                "a variable's value it needs is missing. The plot shows the ARIMAX "
+                "model chosen above it."
             )
         if has_orders:
             how += " Hover over a forecast to see the model behind it."
@@ -2652,7 +2893,7 @@ class FSFinance:
         metrics_note = self.metrics_note_markdown(forecasts_metadata)
         if metrics_note:
             lines += ["### Reading the accuracy metrics", metrics_note]
-        arimax_note = arimax_reading_markdown(forecasts_metadata, ticker_names)
+        arimax_note = arimax_models_markdown(forecasts_metadata, ticker_names)
         if arimax_note:
             lines.append(arimax_note)
         lines += [
@@ -2692,13 +2933,15 @@ class FSFinance:
         Optimization section stacks two parts under `##` headings: Historical Performance Back Test, then Latest
         Optimization. On every page load the available dates are listed and
         the newest is selected. Changing the date reloads both sections from
-        that date's folder; changing the ticker redraws the time series plot. Plots
+        that date's folder; changing the ticker or the ARIMAX model redraws
+        the time series plot and the accuracy table. Plots
         are rebuilt with gr.render() rather than updated in place, because
         updating the value of an existing gr.LinePlot left the chart empty.
         Images in STATIC_FOLDER are served as static files.
         """
         # Make the accuracy table fill its half of the row beside the diagram
-        # without breaking its column headers across lines, show the
+        # without breaking its column headers across lines, make the forecast
+        # skill table fill its panel (its long headers may wrap), show the
         # date-selection title at the size of the "#" section
         # headings without making it a heading (the page title and the
         # section headings stay the only top-level headings), make the accordions' labels bold (its size
@@ -2709,6 +2952,7 @@ class FSFinance:
         css = """
         .metrics-table table { width: 100% !important; }
         .metrics-table th { white-space: nowrap !important; }
+        .skill-table table { width: 100% !important; }
         .date-title p {
             font-size: var(--text-xxl) !important;
             font-weight: var(--prose-header-text-weight, 600) !important;
@@ -2977,18 +3221,28 @@ class FSFinance:
             # Empty unless the forecasts cannot be loaded. The date is not
             # repeated here; the date dropdown at the top shows it.
             timeseries_status_md = gr.Markdown("")
-            # A row with the ticker and the accuracy table (left half) beside
-            # the rolling estimation diagram (right half); then a row with the
-            # ARIMA and ARIMAX summary panels, half each; then the plot on its
-            # own full-width row; then the full-width accordion explaining how to
-            # read the metrics and how the forecasts are made. On narrow
-            # screens the diagram moves below the metrics.
+            # A row with the ticker and ARIMAX model selectors and the
+            # accuracy table (left half) beside the rolling estimation
+            # diagram (right half); then the full-width gray forecast skill
+            # panel; then the plot on its own full-width row; then the
+            # full-width accordion explaining how to read the metrics and how
+            # the forecasts are made. On narrow screens the diagram moves
+            # below the metrics.
             with gr.Row(equal_height=False):
                 with gr.Column(scale=1, min_width=HALF_COLUMN_MIN_WIDTH):
                     ticker_dropdown = gr.Dropdown(
                         choices=[],
                         value=None,
                         label="Ticker",
+                        visible=False,
+                    )
+                    # One ARIMAX model is plotted and scored in the table at
+                    # a time (contract v58 has one per exogenous variable).
+                    # Hidden when the ticker has no ARIMAX forecasts.
+                    arimax_dropdown = gr.Dropdown(
+                        choices=[],
+                        value=None,
+                        label="ARIMAX model (exogenous variable)",
                         visible=False,
                     )
                     metrics_md = gr.Markdown("", elem_classes=["metrics-table"])
@@ -3000,38 +3254,36 @@ class FSFinance:
                 ) as forecast_diagram_column:
                     gr.HTML(diagram_html(FORECAST_DIAGRAM_FILE, FORECAST_DIAGRAM_ALT))
 
-            # The two summary panels side by side, each half the page width:
-            # ARIMA vs. naive on the left, ARIMAX vs. naive and ARIMA
-            # (contract v55) on the right. Each is hidden when it has nothing
-            # to show (no metrics for this date or ticker, or no ARIMAX
-            # before v55), so no empty gray panel appears; the other panel
-            # then takes the row. On narrow screens the right one moves below.
-            with gr.Row(equal_height=True):
-                with gr.Column(
-                    scale=1,
-                    min_width=HALF_COLUMN_MIN_WIDTH,
-                    variant="panel",
-                    visible=False,
-                ) as summary_panel:
-                    metrics_summary_md = gr.Markdown("")
-                with gr.Column(
-                    scale=1,
-                    min_width=HALF_COLUMN_MIN_WIDTH,
-                    variant="panel",
-                    visible=False,
-                ) as arimax_panel:
-                    arimax_summary_md = gr.Markdown("")
+            # The selected ticker's rows of forecast_skill.csv (contract v58)
+            # in one full-width gray panel: every model against the naive
+            # forecast on the same days. Shown whenever the date has
+            # forecasts, with a message for dates without the file.
+            with gr.Row():
+                with gr.Column(variant="panel", visible=False) as skill_panel:
+                    skill_md = gr.Markdown("", elem_classes=["skill-table"])
 
             @gr.render(
-                inputs=[date_dropdown, marker_state, ticker_dropdown],
-                triggers=[date_dropdown.change, ticker_dropdown.change],
+                inputs=[date_dropdown, marker_state, ticker_dropdown, arimax_dropdown],
+                triggers=[
+                    date_dropdown.change,
+                    ticker_dropdown.change,
+                    arimax_dropdown.change,
+                ],
             )
-            def render_timeseries_plot(date, markers, ticker):
+            def render_timeseries_plot(date, markers, ticker, arimax_model):
                 data = self.selected_data(date, markers)
                 if data is None or data.forecasts is None:
                     return
                 ticker = self.resolve_ticker(data.forecasts, ticker)
-                self.timeseries_plot(data.forecasts, ticker)
+                arimax_model = self.resolve_arimax_model(data, ticker, arimax_model)
+                self.timeseries_plot(
+                    data.forecasts,
+                    ticker,
+                    arimax_model,
+                    arimax_series_name(
+                        ticker, arimax_regressors(data.forecasts_metadata, arimax_model)
+                    ),
+                )
 
             # The metrics and methods text is collapsed by default, like the
             # portfolio assumptions accordion.
@@ -3096,28 +3348,63 @@ class FSFinance:
                     gr.update(visible=True),
                 )
 
-            def on_ticker_text(date, markers, ticker):
+            def metrics_table(data, ticker, arimax_model):
+                return self.forecast_metrics_markdown(
+                    data.forecasts_metadata,
+                    data.forecasts_metadata_error,
+                    ticker,
+                    arimax_model,
+                    arimax_model_name(
+                        arimax_regressors(data.forecasts_metadata, arimax_model),
+                        data.ticker_names,
+                    ),
+                )
+
+            def skill_text(data, ticker):
+                if data.forecast_skill is None:
+                    if data.forecast_skill_published:
+                        return (
+                            "**Forecast skill table unavailable.** "
+                            f"{data.forecast_skill_error}"
+                        )
+                    return FORECAST_SKILL_UNPUBLISHED
+                return forecast_skill_markdown(
+                    forecast_skill_rows(data.forecast_skill, ticker),
+                    ticker,
+                    data.ticker_names,
+                )
+
+            # On a date or ticker change: the ARIMAX model choices (models
+            # differ between dates and tickers), the accuracy table, and the
+            # skill panel. Not triggered by the ARIMAX dropdown, which it
+            # updates.
+            def on_ticker_text(date, markers, ticker, arimax_model):
                 data = self.selected_data(date, markers)
                 hidden = gr.update(visible=False)
+                hidden_dropdown = gr.update(choices=[], value=None, visible=False)
                 if data is None or data.forecasts is None:
-                    return "", "", hidden, "", hidden
+                    return "", hidden_dropdown, "", hidden
                 ticker = self.resolve_ticker(data.forecasts, ticker)
-                table_md, summary_md = self.forecast_metrics_markdown(
-                    data.forecasts_metadata, data.forecasts_metadata_error, ticker
-                )
-                ticker_metrics = (
-                    data.forecasts_metadata.metrics_for(ticker)
-                    if data.forecasts_metadata is not None
-                    else None
-                )
-                arimax_md = arimax_summary_markdown(ticker_metrics)
+                choices = self.arimax_choices(data, ticker)
+                arimax_model = self.resolve_arimax_model(data, ticker, arimax_model)
                 return (
-                    table_md,
-                    summary_md,
-                    gr.update(visible=bool(summary_md)),
-                    arimax_md,
-                    gr.update(visible=bool(arimax_md)),
+                    metrics_table(data, ticker, arimax_model),
+                    gr.update(
+                        choices=choices, value=arimax_model, visible=bool(choices)
+                    ),
+                    skill_text(data, ticker),
+                    gr.update(visible=True),
                 )
+
+            # On an ARIMAX model change, only the table's ARIMAX column
+            # changes; the plot is redrawn by render_timeseries_plot.
+            def on_arimax_text(date, markers, ticker, arimax_model):
+                data = self.selected_data(date, markers)
+                if data is None or data.forecasts is None:
+                    return ""
+                ticker = self.resolve_ticker(data.forecasts, ticker)
+                arimax_model = self.resolve_arimax_model(data, ticker, arimax_model)
+                return metrics_table(data, ticker, arimax_model)
 
             app.load(
                 on_load,
@@ -3138,14 +3425,13 @@ class FSFinance:
             gr.on(
                 triggers=[date_dropdown.change, ticker_dropdown.change],
                 fn=on_ticker_text,
-                inputs=[date_dropdown, marker_state, ticker_dropdown],
-                outputs=[
-                    metrics_md,
-                    metrics_summary_md,
-                    summary_panel,
-                    arimax_summary_md,
-                    arimax_panel,
-                ],
+                inputs=[date_dropdown, marker_state, ticker_dropdown, arimax_dropdown],
+                outputs=[metrics_md, arimax_dropdown, skill_md, skill_panel],
+            )
+            arimax_dropdown.change(
+                on_arimax_text,
+                inputs=[date_dropdown, marker_state, ticker_dropdown, arimax_dropdown],
+                outputs=[metrics_md],
             )
 
         # The default theme, with its bundled Source Sans Pro replaced by IBM

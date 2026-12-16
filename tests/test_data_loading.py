@@ -19,8 +19,11 @@ from data_loading import (
     DataLoadError,
     arima_orders,
     arimax_column,
+    arimax_model_keys,
     arimax_orders,
     available_dates,
+    forecast_skill_rows,
+    load_forecast_skill,
     clean_weights,
     final_optimization_agrees,
     folder_date_warnings,
@@ -662,6 +665,87 @@ def test_v54_arimax_columns_load_as_numbers(tmp_path):
     assert arimax_orders(df, "GLD").loc[second].isna().all()
 
 
+# forecast_skill.csv, contract v58. The yield row's order is empty, and an
+# unknown column is ignored.
+FORECAST_SKILL_CSV = (
+    "ticker,exogenous_variable,ar_p,ma_q,order_share,relative_mae,n_evaluated,extra\n"
+    "XBI,n/a,1,0,0.62,0.998,250,x\n"
+    "XBI,I:SPX,0,0,0.71,1.004,250,x\n"
+    "XBI,I:VIX,1,0,0.55,0.999,250,x\n"
+    "XBI,yield_3_month,,,,,250,x\n"
+    "gld,n/a,1,1,0.5,1.01,248,x\n"
+)
+
+
+def test_load_forecast_skill_keeps_na_as_text(tmp_path):
+    df = load_forecast_skill(write_csv(tmp_path / "s.csv", FORECAST_SKILL_CSV))
+    assert list(df.columns) == [
+        "ticker",
+        "exogenous_variable",
+        "ar_p",
+        "ma_q",
+        "order_share",
+        "relative_mae",
+        "n_evaluated",
+    ]
+    # "n/a" is the ARIMA row's value, not a missing cell.
+    assert df["exogenous_variable"].tolist()[0] == "n/a"
+    assert str(df["ar_p"].dtype) == "Int64"
+    assert str(df["n_evaluated"].dtype) == "Int64"
+    assert df["relative_mae"].dtype == float
+    yield_row = df.iloc[3]
+    assert pd.isna(yield_row["ar_p"]) and pd.isna(yield_row["relative_mae"])
+    # Rows in file order, tickers matched case-insensitively.
+    xbi = forecast_skill_rows(df, "xbi")
+    assert xbi["exogenous_variable"].tolist() == [
+        "n/a",
+        "I:SPX",
+        "I:VIX",
+        "yield_3_month",
+    ]
+    assert forecast_skill_rows(df, "GLD")["n_evaluated"].tolist() == [248]
+
+
+@pytest.mark.parametrize(
+    "text, message",
+    [
+        ("ticker,exogenous_variable\nXBI,n/a\n", "missing column"),
+        (
+            "ticker,exogenous_variable,ar_p,ma_q,order_share,relative_mae,n_evaluated\n",
+            "has no rows",
+        ),
+        (
+            "ticker,exogenous_variable,ar_p,ma_q,order_share,relative_mae,n_evaluated\n"
+            "XBI,,1,0,0.5,1.0,250\n",
+            "empty `exogenous_variable`",
+        ),
+        (
+            "ticker,exogenous_variable,ar_p,ma_q,order_share,relative_mae,n_evaluated\n"
+            "XBI,n/a,1.5,0,0.5,1.0,250\n",
+            "`ar_p` is not numeric",
+        ),
+        (
+            "ticker,exogenous_variable,ar_p,ma_q,order_share,relative_mae,n_evaluated\n"
+            "XBI,n/a,1,0,0.5,n/a,250\n",
+            "`relative_mae` is not numeric",
+        ),
+        (
+            "ticker,exogenous_variable,ar_p,ma_q,order_share,relative_mae,n_evaluated\n"
+            "XBI,n/a,1,0,0.5,1.0,\n",
+            "empty `n_evaluated`",
+        ),
+    ],
+)
+def test_load_forecast_skill_rejects_bad_files(tmp_path, text, message):
+    with pytest.raises(DataLoadError, match=message):
+        load_forecast_skill(write_csv(tmp_path / "s.csv", text))
+
+
+def test_load_forecast_skill_missing_file(tmp_path):
+    with pytest.raises(DataLoadError):
+        load_forecast_skill(str(tmp_path / "absent.csv"))
+
+
 def test_forecast_tickers_with_both_column_sets():
     columns = [
         "GLD_arima",
@@ -675,6 +759,37 @@ def test_forecast_tickers_with_both_column_sets():
         "QQQ",
     ]
     assert forecast_tickers(columns) == ["GLD"]
+
+
+# all_forecasts.csv, contract v58: one more ARIMAX model per exogenous
+# variable. GLD_arimax_vix's orders differ from GLD_arimax's on every row.
+V58_FORECASTS_CSV = (
+    "pred_date,GLD_arima,GLD_arima_p,GLD_arima_d,GLD_arima_q,"
+    "GLD_arimax,GLD_arimax_p,GLD_arimax_d,GLD_arimax_q,"
+    "GLD_arimax_vix,GLD_arimax_vix_p,GLD_arimax_vix_d,GLD_arimax_vix_q,"
+    "GLD_naive,GLD\n"
+    "2026-10-07,300.0,1,1,1,300.5,0,1,0,300.7,1,1,1,299.0,301.0\n"
+    "2026-10-08,302.0,1,1,0,301.1,0,1,0,,,,,301.0,\n"
+)
+
+
+def test_v58_arimax_models_by_exact_column_name(tmp_path):
+    path = write_csv(tmp_path / "f.csv", V58_FORECASTS_CSV)
+    df = load_forecasts(path, ["arimax", "arimax_vix"])
+    assert forecast_tickers(df.columns) == ["GLD"]
+    assert arimax_column(df, "GLD", "arimax_vix") == "GLD_arimax_vix"
+    assert arimax_column(df, "GLD", "arimax_yield3m") is None
+    assert df["GLD_arimax_vix"].dtype == float
+    assert str(df["GLD_arimax_vix_p"].dtype) == "Int64"
+    first = pd.Timestamp("2026-10-07")
+    vix = arimax_orders(df, "GLD", "arimax_vix").loc[first]
+    assert (vix["p"], vix["d"], vix["q"]) == (1, 1, 1)
+    spx = arimax_orders(df, "GLD").loc[first]
+    assert (spx["p"], spx["d"], spx["q"]) == (0, 1, 0)
+    # Empty only where its own variable was missing.
+    second = pd.Timestamp("2026-10-08")
+    assert pd.isna(df.loc[second, "GLD_arimax_vix"])
+    assert df.loc[second, "GLD_arimax"] == 301.1
 
 
 def test_malformed_arimax_columns_are_dropped(tmp_path):
@@ -840,17 +955,19 @@ def v55_forecasts_metadata() -> dict:
 def test_forecasts_metadata_loads_v55_arimax(tmp_path):
     fm = load_forecasts_metadata(write_yaml(tmp_path / "fm.yml", v55_forecasts_metadata()))
     gld = fm.metrics_for("GLD")
-    assert gld.arimax.n_evaluated == 19
-    assert gld.arimax.metrics.mae == 1.22
-    assert gld.arimax.metrics.directional_accuracy == 0.54
-    assert gld.arimax.vs_naive.skill == 0.024
+    arimax = gld.arimax_models["arimax"]
+    assert arimax.n_evaluated == 19
+    assert arimax.metrics.mae == 1.22
+    assert arimax.metrics.directional_accuracy == 0.54
+    assert arimax.vs_naive.skill == 0.024
     # Read as published, not arimax.mae / arima.mae (1.22 / 1.21 = 1.008).
-    assert gld.arimax.vs_arima.relative_mae == 1.004
-    assert gld.arimax.vs_arima.skill == -0.004
+    assert arimax.vs_arima.relative_mae == 1.004
+    assert arimax.vs_arima.skill == -0.004
     # ARIMA's own numbers are unchanged.
     assert gld.relative_mae == 0.968
-    assert fm.metrics_for("nvda").arimax is None
-    [variable] = fm.arimax_exogenous_variables
+    assert fm.metrics_for("nvda").arimax_models == {}
+    assert list(fm.arimax_models) == ["arimax"]
+    [variable] = fm.arimax_models["arimax"]
     assert variable.symbol == "I:SPX"
     assert variable.transform == "log_return"
     assert variable.lag_sessions == 1
@@ -858,8 +975,10 @@ def test_forecasts_metadata_loads_v55_arimax(tmp_path):
 
 def test_forecasts_metadata_arimax_absent_before_v55(tmp_path):
     fm = load_forecasts_metadata(write_yaml(tmp_path / "fm.yml", v24_forecasts_metadata()))
-    assert fm.metrics_for("gld").arimax is None
-    assert fm.arimax_exogenous_variables is None
+    assert fm.metrics_for("gld").arimax_models == {}
+    assert fm.arimax_models == {}
+    assert arimax_model_keys(fm) == ["arimax"]
+    assert arimax_model_keys(None) == ["arimax"]
 
 
 @pytest.mark.parametrize(
@@ -871,7 +990,7 @@ def test_forecasts_metadata_ignores_malformed_arimax(tmp_path, bad_block):
     document["ticker_metrics"]["gld"]["arimax"] = bad_block
     fm = load_forecasts_metadata(write_yaml(tmp_path / "fm.yml", document))
     gld = fm.metrics_for("gld")
-    assert gld.arimax is None
+    assert "arimax" not in gld.arimax_models
     assert gld.relative_mae == 0.968  # the rest of the file still loads
 
 
@@ -879,10 +998,67 @@ def test_forecasts_metadata_ignores_malformed_regressors(tmp_path):
     document = v55_forecasts_metadata()
     document["models"]["arimax"]["exogenous_variables"] = "I:SPX"
     fm = load_forecasts_metadata(write_yaml(tmp_path / "fm.yml", document))
-    assert fm.arimax_exogenous_variables is None
+    # The model is still offered, without regressors to name.
+    assert fm.arimax_models == {"arimax": []}
     document["models"]["arimax"]["exogenous_variables"] = [{"lag_sessions": 1}]
     fm = load_forecasts_metadata(write_yaml(tmp_path / "fm2.yml", document))
-    assert fm.arimax_exogenous_variables is None  # no symbol to name
+    assert fm.arimax_models == {"arimax": []}  # no symbol to name
+
+
+def v58_forecasts_metadata() -> dict:
+    """
+    Return the v55 document with the contract v58 models: arimax_vix and
+    arimax_yield3m, each with one regressor, written before `arimax` to
+    show "arimax" still comes first. gld has an arimax_vix block only.
+    """
+    document = v55_forecasts_metadata()
+    models = document["models"]
+    for key, symbol, transform, lag in (
+        ("arimax_yield3m", "yield_3_month", "difference", 2),
+        ("arimax_vix", "I:VIX", "log_level", 1),
+    ):
+        models[key] = {
+            **models["arimax"],
+            "exogenous_variables": [
+                {
+                    "lag_sessions": lag,
+                    "source": "massive",
+                    "symbol": symbol,
+                    "transform": transform,
+                }
+            ],
+        }
+    document["models"] = {
+        "arimax_yield3m": models.pop("arimax_yield3m"),
+        "arimax_vix": models.pop("arimax_vix"),
+        **models,
+        # Not a model key: an order column suffix would be ambiguous.
+        "arimax_p": {"exogenous_variables": []},
+    }
+    document["ticker_metrics"]["gld"]["arimax_vix"] = {
+        "mae": 1.20,
+        "n_evaluated": 17,
+        "vs_arima": {"relative_mae": 0.991, "skill": 0.009},
+        "vs_naive": {"relative_mae": 0.96, "skill": 0.04},
+    }
+    return document
+
+
+def test_forecasts_metadata_loads_v58_models(tmp_path):
+    # Written unsorted (write_yaml sorts keys), so the models come before
+    # "arimax" in the file and the order rule is tested.
+    path = tmp_path / "fm.yml"
+    with open(path, "w", encoding="utf-8") as file:
+        yaml.safe_dump(v58_forecasts_metadata(), file, sort_keys=False)
+    fm = load_forecasts_metadata(str(path))
+    assert list(fm.arimax_models) == ["arimax", "arimax_yield3m", "arimax_vix"]
+    assert arimax_model_keys(fm) == ["arimax", "arimax_yield3m", "arimax_vix"]
+    [vix] = fm.arimax_models["arimax_vix"]
+    assert (vix.symbol, vix.transform, vix.lag_sessions) == ("I:VIX", "log_level", 1)
+    gld = fm.metrics_for("gld")
+    assert set(gld.arimax_models) == {"arimax", "arimax_vix"}
+    assert gld.arimax_models["arimax_vix"].n_evaluated == 17
+    assert gld.arimax_models["arimax_vix"].vs_naive.relative_mae == 0.96
 
 
 def test_forecasts_metadata_order_selection_is_optional(tmp_path):

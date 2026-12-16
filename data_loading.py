@@ -1,7 +1,7 @@
 """
 Load and validate the files the backend delivers to the S3 bucket.
 
-Every loader in this module follows docs/INTERFACE_CONTRACT.md (contract version 57)
+Every loader in this module follows docs/INTERFACE_CONTRACT.md (contract version 58)
 and raises DataLoadError with a human-readable message when a file is
 missing, does not parse, predates contract v4, or lacks a required key,
 column, group, or dataset. Anything the contract does not require is ignored,
@@ -21,14 +21,14 @@ import math
 import os
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import h5py
 import numpy as np
 import pandas as pd
 import yaml
 
-CONTRACT_VERSION = 57
+CONTRACT_VERSION = 58
 # Format of `computed_at` in the metadata files (contract v48), in UTC.
 UTC_TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -42,6 +42,21 @@ BACKTEST_DAILY_KEY = "portfolio_backtest_daily.csv"
 BACKTEST_METADATA_KEY = "portfolio_backtest_metadata.yml"
 # Optional (added in contract v56); not part of the date availability rule.
 TICKER_NAMES_KEY = "ticker_names.yml"
+# Optional (added in contract v58), in the time series folder; not part of
+# the date availability rule.
+FORECAST_SKILL_KEY = "forecast_skill.csv"
+# forecast_skill.csv columns the app shows, and the `exogenous_variable`
+# value of the ARIMA row (a value, not a missing cell).
+FORECAST_SKILL_COLUMNS = (
+    "ticker",
+    "exogenous_variable",
+    "ar_p",
+    "ma_q",
+    "order_share",
+    "relative_mae",
+    "n_evaluated",
+)
+FORECAST_SKILL_ARIMA = "n/a"
 
 SUPPORTED_ANNUALIZATION = "arithmetic"
 SUPPORTED_BACKTEST_ANNUALIZATION = "compounded"
@@ -74,7 +89,15 @@ NAIVE_SUFFIX = "_naive"
 # suffix: "T_arimax" does not end with "_arima", and "T_arimax_p" does not
 # end with "_arima_p", so the ARIMA lookups never pick these up.
 ARIMAX_SUFFIX = "_arimax"
-ARIMAX_ORDER_SUFFIXES = ("_arimax_p", "_arimax_d", "_arimax_q")
+# Since contract v58 there can be several ARIMAX models, one per exogenous
+# variable. Each has a key that names its columns (`T_<key>`, `T_<key>_p`,
+# ...) and its metadata blocks (`models.<key>`, `ticker_metrics.<t>.<key>`).
+# The S&P 500 model keeps the key "arimax" (its v54 columns). A key is
+# "arimax" followed by words of two or more lowercase letters and digits,
+# each after "_", so no key ends in "_p", "_d", or "_q". The keys are read
+# from the metadata, never discovered from the CSV's column names.
+ARIMAX_KEY = "arimax"
+ARIMAX_MODEL_KEY_RE = re.compile(r"^arimax(?:_[a-z][a-z0-9]+)*$", re.ASCII)
 # Units all_forecasts_metadata.yml must declare for the metrics it reports.
 EXPECTED_METRIC_UNITS = {
     "rmse": "usd_per_share",
@@ -247,13 +270,15 @@ class Comparison:
 @dataclass(frozen=True)
 class ArimaxMetrics:
     """
-    ARIMAX accuracy for one ticker (contract v55), from the `arimax` block
-    of `ticker_metrics.<ticker>`. metrics are over n_evaluated days, those
-    on which ARIMAX, ARIMA, the naive forecast, and the actual close are
-    all present (normally the ticker's own n_evaluated, fewer if an
-    exogenous value was missing). vs_naive and vs_arima compare ARIMAX's
-    MAE with each model's on those same days; they come from the backend
-    and are never recomputed here.
+    Accuracy of one ARIMAX model for one ticker, from its block of
+    `ticker_metrics.<ticker>`: `arimax` (contract v55) or, since v58, the
+    block of any other ARIMAX model key. metrics are over n_evaluated days,
+    those on which this model, ARIMA, the naive forecast, and the actual
+    close are all present (normally the ticker's own n_evaluated, fewer if
+    an exogenous value was missing), so different models can cover
+    different days. vs_naive and vs_arima compare the model's MAE with
+    each other model's on those same days; they come from the backend and
+    are never recomputed here.
     """
 
     metrics: ModelMetrics
@@ -265,10 +290,11 @@ class ArimaxMetrics:
 @dataclass(frozen=True)
 class ExogenousVariable:
     """
-    One ARIMAX regressor, from `models.arimax.exogenous_variables`
-    (contract v55): the series' symbol (e.g. "I:SPX"), its source, the
-    transform applied (e.g. "log_return"), and how many sessions it is
-    lagged. Any value but the symbol can be None when absent.
+    One ARIMAX regressor, from `models.<model_key>.exogenous_variables`
+    (contract v55, other model keys since v58): the series' symbol (e.g.
+    "I:SPX" or "yield_3_month"), its source, the transform applied (e.g.
+    "log_return"), and how many sessions it is lagged. Any value but the
+    symbol can be None when absent.
     """
 
     symbol: str
@@ -284,8 +310,9 @@ class TickerMetrics:
     from all_forecasts_metadata.yml. relative_mae is ARIMA MAE / naive MAE
     (below 1 means ARIMA was more accurate) and skill is 1 - relative_mae
     (above 0 means ARIMA beat the naive forecast). Any value can be None.
-    arimax is the ARIMAX block (contract v55), None for older files or when
-    it is malformed.
+    arimax_models maps each ARIMAX model key (`arimax` since contract v55,
+    others since v58) to its block; a model is absent for older files, for
+    a ticker the model has no block for, or when its block is malformed.
     """
 
     n_evaluated: int | None
@@ -295,7 +322,7 @@ class TickerMetrics:
     naive: ModelMetrics
     relative_mae: float | None
     skill: float | None
-    arimax: ArimaxMetrics | None = None
+    arimax_models: dict[str, ArimaxMetrics] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -306,8 +333,10 @@ class ForecastsMetadata:
     tickers up with metrics_for(), which ignores case. The ARIMA order
     selection rule and its tie-break are optional free text from the
     backend (the tie-break since v23), None when absent.
-    arimax_exogenous_variables lists the ARIMAX regressors from
-    `models.arimax` (contract v55), None for older files or when malformed.
+    arimax_models maps each ARIMAX model key in `models` (`arimax` since
+    contract v55, one key per exogenous variable since v58), `arimax` first
+    and the others in file order, to its regressors (an empty list when the
+    block names none it can read). It is empty for older files.
     """
 
     training_window_start_date: str
@@ -323,7 +352,7 @@ class ForecastsMetadata:
     arima_order_selection: str | None
     arima_order_selection_tie_break: str | None
     ticker_metrics: dict[str, TickerMetrics]
-    arimax_exogenous_variables: list[ExogenousVariable] | None = None
+    arimax_models: dict[str, list[ExogenousVariable]] = field(default_factory=dict)
 
     def metrics_for(self, ticker: str) -> TickerMetrics | None:
         """
@@ -1107,7 +1136,7 @@ def model_orders(
 
     suffixes : tuple[str, str, str]
         The `p`, `d`, and `q` column suffixes: ORDER_SUFFIXES for ARIMA or
-        ARIMAX_ORDER_SUFFIXES for ARIMAX.
+        arimax_order_suffixes(model_key) for an ARIMAX model.
 
     Returns
     -------
@@ -1150,15 +1179,37 @@ def arima_orders(df: pd.DataFrame, ticker: str) -> pd.DataFrame:
     return model_orders(df, ticker, ORDER_SUFFIXES)
 
 
-def arimax_orders(df: pd.DataFrame, ticker: str) -> pd.DataFrame:
+def arimax_order_suffixes(model_key: str = ARIMAX_KEY) -> tuple[str, str, str]:
     """
-    Return the ARIMAX model orders behind each of a ticker's forecasts
-    (contract v54).
+    Return the `p`, `d`, and `q` column suffixes of an ARIMAX model.
+
+    Parameters
+    ----------
+    model_key : str
+        The model's key, e.g. "arimax" (contract v54) or "arimax_vix"
+        (v58).
+
+    Returns
+    -------
+    tuple[str, str, str]
+        E.g. ("_arimax_vix_p", "_arimax_vix_d", "_arimax_vix_q").
+    """
+    return (f"_{model_key}_p", f"_{model_key}_d", f"_{model_key}_q")
+
+
+def arimax_orders(
+    df: pd.DataFrame, ticker: str, model_key: str = ARIMAX_KEY
+) -> pd.DataFrame:
+    """
+    Return the orders of one ARIMAX model behind each of a ticker's
+    forecasts (contract v54; other models since v58).
 
     `p`, `d`, and `q` describe ARIMAX(p, d, q) on log prices: a regression
     of daily log returns on the exogenous variables with ARMA(p, q) errors.
     Unlike ARIMA's, (p, q) = (0, 0) can occur. Orders are missing on rows
-    with no ARIMAX forecast and for date folders without the columns.
+    with no forecast from this model and for date folders without the
+    columns. Columns are found by exact name, so `T_arimax_vix_p` is never
+    read for the `arimax` model.
 
     Parameters
     ----------
@@ -1167,18 +1218,24 @@ def arimax_orders(df: pd.DataFrame, ticker: str) -> pd.DataFrame:
 
     ticker : str
         The ticker.
+
+    model_key : str
+        The ARIMAX model's key; "arimax" by default.
 
     Returns
     -------
     pd.DataFrame
         Columns `p`, `d`, `q` (nullable integers), indexed like df.
     """
-    return model_orders(df, ticker, ARIMAX_ORDER_SUFFIXES)
+    return model_orders(df, ticker, arimax_order_suffixes(model_key))
 
 
-def arimax_column(df: pd.DataFrame, ticker: str) -> str | None:
+def arimax_column(
+    df: pd.DataFrame, ticker: str, model_key: str = ARIMAX_KEY
+) -> str | None:
     """
-    Return the name of a ticker's ARIMAX forecast column, if present.
+    Return the name of a ticker's forecast column for one ARIMAX model, if
+    present.
 
     Parameters
     ----------
@@ -1188,13 +1245,44 @@ def arimax_column(df: pd.DataFrame, ticker: str) -> str | None:
     ticker : str
         The ticker.
 
+    model_key : str
+        The ARIMAX model's key; "arimax" by default.
+
     Returns
     -------
     str | None
-        `T_arimax`, or None if the date folder predates contract v54.
+        `T_<model_key>`, e.g. `T_arimax`, or None if the date folder does
+        not have it (before contract v54 for `arimax`, v58 for the others).
     """
-    column = f"{ticker}{ARIMAX_SUFFIX}"
+    column = f"{ticker}_{model_key}"
     return column if column in df.columns else None
+
+
+def arimax_model_keys(forecasts_metadata: "ForecastsMetadata | None") -> list[str]:
+    """
+    Return the keys of the ARIMAX models whose forecasts a date's
+    all_forecasts.csv can hold.
+
+    The keys are read from the metadata (`models.<key>`, contract v55 and
+    v58), never discovered from the CSV's column names. A date without
+    them (before v55, or without the metadata) can still have the v54
+    `T_arimax` columns, whose key is fixed by the contract, so "arimax" is
+    always included, first.
+
+    Parameters
+    ----------
+    forecasts_metadata : ForecastsMetadata | None
+        The date's loaded forecasts metadata, if any.
+
+    Returns
+    -------
+    list[str]
+        "arimax", then the other model keys in file order.
+    """
+    keys = [ARIMAX_KEY]
+    if forecasts_metadata is not None:
+        keys += [key for key in forecasts_metadata.arimax_models if key != ARIMAX_KEY]
+    return keys
 
 
 def naive_column(df: pd.DataFrame, ticker: str) -> str | None:
@@ -1218,7 +1306,9 @@ def naive_column(df: pd.DataFrame, ticker: str) -> str | None:
     return column if column in df.columns else None
 
 
-def load_forecasts(path: str) -> pd.DataFrame:
+def load_forecasts(
+    path: str, arimax_keys: Iterable[str] = (ARIMAX_KEY,)
+) -> pd.DataFrame:
     """
     Load and validate all_forecasts.csv.
 
@@ -1227,17 +1317,23 @@ def load_forecasts(path: str) -> pd.DataFrame:
     NaN on rows with no actual value yet (the live forecast row), and
     `T_arima` can be NaN where the previous close was missing (v20).
 
-    Optional columns are converted when present: `T_naive` (v19) and
-    `T_arimax` (v54) to float, and `T_arima_p`, `T_arima_d`, `T_arima_q`
-    (v16, v18) and `T_arimax_p`, `T_arimax_d`, `T_arimax_q` (v54) to
-    nullable integers. A malformed optional column is dropped rather than
-    rejecting the file. Columns are found by exact name, so the ARIMAX
-    columns are never mistaken for ARIMA ones.
+    Optional columns are converted when present: `T_naive` (v19) and each
+    ARIMAX model's `T_<model_key>` (`T_arimax` since v54, others since v58)
+    to float, and `T_arima_p`, `T_arima_d`, `T_arima_q` (v16, v18) and each
+    ARIMAX model's `T_<model_key>_p`, `_d`, `_q` to nullable integers. A
+    malformed optional column is dropped rather than rejecting the file.
+    Columns are found by exact name, so the ARIMAX columns are never
+    mistaken for ARIMA ones, nor one ARIMAX model's for another's. Columns
+    of models not in arimax_keys are left as read and are not used.
 
     Parameters
     ----------
     path : str
         Local path of the downloaded file.
+
+    arimax_keys : Iterable[str]
+        Keys of the ARIMAX models to convert, from arimax_model_keys();
+        "arimax" alone by default.
 
     Returns
     -------
@@ -1268,9 +1364,12 @@ def load_forecasts(path: str) -> pd.DataFrame:
                     f"`{FORECASTS_KEY}` column `{column}` is not numeric."
                 )
         _clean_optional_column(df, f"{ticker}{NAIVE_SUFFIX}", whole_numbers=False)
-        _clean_optional_column(df, f"{ticker}{ARIMAX_SUFFIX}", whole_numbers=False)
-        for suffix in ORDER_SUFFIXES + ARIMAX_ORDER_SUFFIXES:
+        for suffix in ORDER_SUFFIXES:
             _clean_optional_column(df, f"{ticker}{suffix}", whole_numbers=True)
+        for model_key in arimax_keys:
+            _clean_optional_column(df, f"{ticker}_{model_key}", whole_numbers=False)
+            for suffix in arimax_order_suffixes(model_key):
+                _clean_optional_column(df, f"{ticker}{suffix}", whole_numbers=True)
     df.index.name = "pred_date"
     return df.sort_index()
 
@@ -1456,16 +1555,17 @@ def _comparison(node, dotted_path: str) -> Comparison:
 
 def _parse_arimax_metrics(node, dotted_path: str) -> ArimaxMetrics | None:
     """
-    Read a ticker's optional ARIMAX block (contract v55).
+    Read one of a ticker's optional ARIMAX model blocks (`arimax` since
+    contract v55, other model keys since v58).
 
     The block is optional: it is None when absent (older files), and when
     malformed it is ignored with a console message, so the ARIMA and naive
-    metrics can still be shown.
+    metrics and the other models can still be shown.
 
     Parameters
     ----------
     node : Any
-        The `arimax` mapping of `ticker_metrics.<ticker>`, if any.
+        The model's mapping of `ticker_metrics.<ticker>`, if any.
 
     dotted_path : str
         Path of the block, used in messages.
@@ -1493,33 +1593,34 @@ def _parse_arimax_metrics(node, dotted_path: str) -> ArimaxMetrics | None:
         return None
 
 
-def _parse_exogenous_variables(models: dict) -> list[ExogenousVariable] | None:
+def _parse_exogenous_variables(block, model_key: str) -> list[ExogenousVariable]:
     """
-    Read the ARIMAX regressors from `models.arimax.exogenous_variables`
-    (contract v55).
+    Read one ARIMAX model's regressors from
+    `models.<model_key>.exogenous_variables` (contract v55; other model
+    keys since v58).
 
-    Optional: None when the block is absent (older files) or malformed
-    (with a console message). Entries without a symbol are skipped, and an
-    empty result counts as absent.
+    A missing or malformed list (with a console message) gives an empty
+    list, and entries without a symbol are skipped, so the model can still
+    be offered without naming its regressor.
 
     Parameters
     ----------
-    models : dict
-        The `models` mapping of the metadata (empty if absent).
+    block : Any
+        The `models.<model_key>` mapping.
+
+    model_key : str
+        The model's key, used in messages.
 
     Returns
     -------
-    list[ExogenousVariable] | None
-        The regressors, in file order, or None.
+    list[ExogenousVariable]
+        The regressors, in file order; empty if none could be read.
     """
-    arimax = models.get("arimax")
-    if not isinstance(arimax, dict):
-        return None
-    entries = arimax.get("exogenous_variables")
+    entries = block.get("exogenous_variables") if isinstance(block, dict) else None
     if not isinstance(entries, list):
         if entries is not None:
-            print("Ignoring malformed `models.arimax.exogenous_variables`.")
-        return None
+            print(f"Ignoring malformed `models.{model_key}.exogenous_variables`.")
+        return []
     variables = []
     for entry in entries:
         symbol = _optional_str(entry, "symbol")
@@ -1533,7 +1634,40 @@ def _parse_exogenous_variables(models: dict) -> list[ExogenousVariable] | None:
                 lag_sessions=_optional_int(entry, "lag_sessions"),
             )
         )
-    return variables or None
+    return variables
+
+
+def _parse_arimax_models(models: dict) -> dict[str, list[ExogenousVariable]]:
+    """
+    Find the ARIMAX models described in the metadata's `models` mapping:
+    every key that starts with "arimax" (contract v55 and v58) and has the
+    contract's model-key form, with its regressors. Other keys (`arima`,
+    `naive`, anything unknown) are ignored, and a key that starts with
+    "arimax" but does not have that form is skipped with a console message.
+
+    Parameters
+    ----------
+    models : dict
+        The `models` mapping of the metadata (empty if absent).
+
+    Returns
+    -------
+    dict[str, list[ExogenousVariable]]
+        Model key -> regressors, "arimax" first, then file order. Empty for
+        files before v55.
+    """
+    found = {}
+    for key, block in models.items():
+        key = str(key)
+        if not key.startswith(ARIMAX_KEY):
+            continue
+        if not ARIMAX_MODEL_KEY_RE.match(key) or not isinstance(block, dict):
+            print(f"Ignoring malformed ARIMAX model `models.{key}`.")
+            continue
+        found[key] = _parse_exogenous_variables(block, key)
+    ordered = {ARIMAX_KEY: found.pop(ARIMAX_KEY)} if ARIMAX_KEY in found else {}
+    ordered.update(found)
+    return ordered
 
 
 def load_forecasts_metadata(path: str) -> ForecastsMetadata:
@@ -1543,8 +1677,10 @@ def load_forecasts_metadata(path: str) -> ForecastsMetadata:
     The `units` block must declare the units the contract specifies for
     every metric, so values are never shown with the wrong units. Metric
     values may be null, and per-ticker keys are lowercase in the file.
-    Unknown keys are ignored. The ARIMAX metrics and model description
-    (contract v55) are optional and read only when present.
+    Unknown keys are ignored. The ARIMAX metrics and model descriptions
+    (contract v55, one model per exogenous variable since v58) are
+    optional and read only when present; the ARIMAX models are the keys of
+    `models` that start with "arimax".
 
     Parameters
     ----------
@@ -1567,11 +1703,22 @@ def load_forecasts_metadata(path: str) -> ForecastsMetadata:
     ticker_nodes = _get(document, "ticker_metrics", key)
     if not isinstance(ticker_nodes, dict):
         raise DataLoadError(f"`{key}` key `ticker_metrics` is not a mapping.")
+    models = document.get("models")
+    models = models if isinstance(models, dict) else {}
+    arimax_models = _parse_arimax_models(models)
     metrics = {}
     for ticker, node in ticker_nodes.items():
         prefix = f"ticker_metrics.{ticker}"
         if not isinstance(node, dict):
             raise DataLoadError(f"`{key}` key `{prefix}` is not a mapping.")
+        ticker_models = {}
+        # "arimax" is read even without `models.arimax`, as before v58.
+        for model_key in dict.fromkeys([ARIMAX_KEY, *arimax_models]):
+            parsed = _parse_arimax_metrics(
+                node.get(model_key), f"{prefix}.{model_key}"
+            )
+            if parsed is not None:
+                ticker_models[model_key] = parsed
         metrics[str(ticker).lower()] = TickerMetrics(
             n_evaluated=_optional_number(
                 node, "n_evaluated", f"{prefix}.n_evaluated", integer=True
@@ -1584,11 +1731,9 @@ def load_forecasts_metadata(path: str) -> ForecastsMetadata:
                 node, "relative_mae", f"{prefix}.relative_mae"
             ),
             skill=_optional_number(node, "skill", f"{prefix}.skill"),
-            arimax=_parse_arimax_metrics(node.get("arimax"), f"{prefix}.arimax"),
+            arimax_models=ticker_models,
         )
     evaluation_window = document.get("evaluation_window")
-    models = document.get("models")
-    models = models if isinstance(models, dict) else {}
     return ForecastsMetadata(
         training_window_start_date=str(
             _get(document, "forecast_window.training_window_start_date", key)
@@ -1615,8 +1760,99 @@ def load_forecasts_metadata(path: str) -> ForecastsMetadata:
             models.get("arima"), "order_selection_tie_break"
         ),
         ticker_metrics=metrics,
-        arimax_exogenous_variables=_parse_exogenous_variables(models),
+        arimax_models=arimax_models,
     )
+
+
+def load_forecast_skill(path: str) -> pd.DataFrame:
+    """
+    Load and validate forecast_skill.csv (contract v58): one row per
+    ticker and model, comparing each model's MAE with the naive
+    forecast's over the same days for all of a ticker's models.
+
+    The file has no index column, and `n/a` (the ARIMA row's
+    `exogenous_variable`) is a value, not a missing cell, so only empty
+    cells are read as missing. Every column in FORECAST_SKILL_COLUMNS is
+    required; unknown columns are dropped. Tickers are uppercased, as the
+    contract writes them. `ar_p`, `ma_q`, and `n_evaluated` become
+    nullable integers and `order_share` and `relative_mae` floats; only
+    `ar_p`, `ma_q`, `order_share`, and `relative_mae` may be empty. Nothing
+    is computed here: every value is shown as the backend published it.
+
+    Parameters
+    ----------
+    path : str
+        Local path of the downloaded file.
+
+    Returns
+    -------
+    pd.DataFrame
+        The FORECAST_SKILL_COLUMNS, in file order (ARIMA first, then each
+        ARIMAX model, per ticker).
+    """
+    key = FORECAST_SKILL_KEY
+    _require_file(path, key)
+    try:
+        df = pd.read_csv(
+            path,
+            encoding="utf-8",
+            keep_default_na=False,
+            na_values=[""],
+            dtype={"ticker": str, "exogenous_variable": str},
+        )
+    except (pd.errors.ParserError, pd.errors.EmptyDataError, UnicodeDecodeError):
+        raise DataLoadError(f"`{key}` is not a readable CSV file.")
+    missing = [column for column in FORECAST_SKILL_COLUMNS if column not in df.columns]
+    if missing:
+        raise DataLoadError(f"`{key}` is missing column `{missing[0]}`.")
+    df = df[list(FORECAST_SKILL_COLUMNS)].copy()
+    if df.empty:
+        raise DataLoadError(f"`{key}` has no rows.")
+    for column in ("ticker", "exogenous_variable"):
+        values = df[column].astype("string").str.strip()
+        if values.isna().any() or (values == "").any():
+            raise DataLoadError(f"`{key}` has empty `{column}` values.")
+        df[column] = values.astype(str)
+    df["ticker"] = df["ticker"].str.upper()
+    for column, whole_numbers in (
+        ("ar_p", True),
+        ("ma_q", True),
+        ("order_share", False),
+        ("relative_mae", False),
+        ("n_evaluated", True),
+    ):
+        original = df[column]
+        converted = pd.to_numeric(original, errors="coerce")
+        malformed = converted.isna() & original.notna()
+        if whole_numbers:
+            malformed |= converted.notna() & (converted % 1 != 0)
+        if malformed.any():
+            raise DataLoadError(f"`{key}` column `{column}` is not numeric.")
+        df[column] = converted.astype("Int64") if whole_numbers else converted.astype(float)
+    if df["n_evaluated"].isna().any():
+        raise DataLoadError(f"`{key}` has empty `n_evaluated` values.")
+    return df.reset_index(drop=True)
+
+
+def forecast_skill_rows(forecast_skill: pd.DataFrame, ticker: str) -> pd.DataFrame:
+    """
+    Return one ticker's rows of forecast_skill.csv, in file order (ARIMA
+    first, then each ARIMAX model), matching the ticker case-insensitively.
+
+    Parameters
+    ----------
+    forecast_skill : pd.DataFrame
+        Table from load_forecast_skill().
+
+    ticker : str
+        The ticker, in any case.
+
+    Returns
+    -------
+    pd.DataFrame
+        The ticker's rows (empty if it has none).
+    """
+    return forecast_skill[forecast_skill["ticker"] == ticker.upper()]
 
 
 def load_backtest_daily(path: str) -> pd.DataFrame:

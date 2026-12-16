@@ -21,9 +21,12 @@ The backend does all the modeling and publishes its results; this app only lists
                                              names of tickers and regressors
    <time series folder>/YYYY-MM-DD/
        all_forecasts.csv                     marker; ARIMA, naive, and
-                                             ARIMAX (v54+) forecasts
+                                             ARIMAX (v54+; one model per
+                                             exogenous variable, v58+) forecasts
        all_forecasts_metadata.yml            optional (contract v21+); ARIMAX
                                              metrics and regressors (v55+)
+       forecast_skill.csv                    optional (contract v58+); every
+                                             model vs. naive on the same days
             │
             ▼
  app.py   entry point; FSFinance builds the single Gradio page
@@ -39,7 +42,8 @@ The backend does all the modeling and publishes its results; this app only lists
    │      in-memory cache shared by all visitors, keyed by date + ETags,
    │      at most MAX_CACHED_DATES dates (least recently used dropped)
    │
-   └─ 3. DISPLAY   per visitor (selected date and ticker in Gradio state)
+   └─ 3. DISPLAY   per visitor (selected date, ticker, and ARIMAX model in
+                   Gradio inputs)
           # AliciaData Finance       page title (the display name)
           links to the docs          dashboard guide; methods and results
           date selector              date dropdown; individual assets accordion
@@ -49,12 +53,13 @@ The backend does all the modeling and publishes its results; this app only lists
             ## Historical Performance Back Test   metric cards beside the rolling
                                                   optimization diagram (static/), growth of $1
             ## Latest Optimization                frontier, random portfolios, weights
-          # Timeseries Analysis      ticker and backend metrics beside the rolling
-                                     estimation diagram (static/); then the ARIMA
-                                     vs. naive and ARIMAX (v55+) summaries side by
-                                     side; then the actual, ARIMA, ARIMAX (v54+),
+          # Timeseries Analysis      ticker and ARIMAX model selectors and backend
+                                     metrics (ARIMA, selected ARIMAX, naive) beside
+                                     the rolling estimation diagram (static/); then
+                                     the forecast skill table (v58+), full width;
+                                     then the actual, ARIMA, selected ARIMAX (v54+),
                                      and naive plot, full width; then the methods
-                                     accordion (incl. reading the ARIMAX comparisons)
+                                     accordion (incl. the ARIMAX models)
           disclaimer, once at the bottom
             │
             ▼
@@ -76,10 +81,13 @@ All data lives in one S3 bucket, served by a self-hosted [Garage](https://garage
 | `T_naive` | v19 | float (optional) |
 | `T_arimax` | v54 | float (optional) |
 | `T_arimax_p`, `T_arimax_d`, `T_arimax_q` | v54 | nullable integers (optional) |
+| `T_<model_key>`, `T_<model_key>_p`, `_d`, `_q` (e.g. `T_arimax_vix`) | v58 | float and nullable integers (optional) |
 
-Exact suffixes matter since v54: `T_arimax` contains `_arima` but does not end with it, and `T_arimax_p` does not end with `_arima_p`, so the ARIMA lookups never pick up the ARIMAX columns. A malformed optional column is dropped with a console message instead of rejecting the file, and a date folder without a column simply shows nothing for it (for example, no ARIMAX line before v54).
+Exact suffixes matter since v54: `T_arimax` contains `_arima` but does not end with it, and `T_arimax_p` does not end with `_arima_p`, so the ARIMA lookups never pick up the ARIMAX columns. Since v58 the backend fits one ARIMAX model per exogenous variable; each model has a key (`arimax` for the S&P 500 model, plus keys such as `arimax_vix` and `arimax_yield3m`), and its columns are found by their exact names, `T_<model_key>` and its order columns. The model keys are read from the keys of `models` in `all_forecasts_metadata.yml` that start with `arimax` (`arimax_model_keys()`), never discovered from the CSV's column names, so the app loads the metadata before the CSV. A malformed optional column is dropped with a console message instead of rejecting the file, and a date folder without a column simply shows nothing for it (for example, no ARIMAX line before v54).
 
-`all_forecasts_metadata.yml` holds every accuracy metric; the app never computes one. Since v55 each ticker may have an `arimax` block, including its comparisons with the naive forecast and with ARIMA (`vs_naive`, `vs_arima`), and `models.arimax.exogenous_variables` lists the ARIMAX regressors, which the app names by their symbol. Both are optional: they load as `None` when absent, and a malformed ARIMAX block is skipped with a console message so the ARIMA and naive metrics still show. Ticker keys in this file are lowercase and are matched case-insensitively.
+`all_forecasts_metadata.yml` holds every accuracy metric; the app never computes one. Since v55 each ticker may have an `arimax` block, and since v58 one block per ARIMAX model key, each with its comparisons with the naive forecast and with ARIMA (`vs_naive`, `vs_arima`) over that model's own scored days; `models.<model_key>.exogenous_variables` lists each model's regressor, which the app names by its symbol and full name (from `ticker_names.yml`). All are optional, and a malformed ARIMAX block is skipped with a console message so the ARIMA and naive metrics and the other models still show. Ticker keys in this file are lowercase and are matched case-insensitively.
+
+`forecast_skill.csv` (v58) compares every model of a ticker, ARIMA and each ARIMAX model, with the naive forecast on exactly the same days: its most frequent (p, q) order, the share of days with that order, and its relative MAE. It has no index column, and its ARIMA rows' `exogenous_variable` is the text `n/a`, so `load_forecast_skill()` reads only empty cells as missing. The app shows the selected ticker's rows in the gray panel above the time series plot; a date without the file shows a message there instead. The visitor chooses which one ARIMAX model the plot and the accuracy table show with the ARIMAX model dropdown.
 
 ### Hosting
 
