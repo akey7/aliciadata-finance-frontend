@@ -21,7 +21,7 @@ The dashboard is a single page, read from top to bottom:
 2. **Portfolio Optimization:**
    - **Historical Performance Back Test:** how an optimized portfolio did over about the last year of trading days, compared with an equal-weight baseline.
    - **Latest Optimization:** the optimized portfolios estimated from the most recent data.
-3. **Timeseries Analysis:** two kinds of one-day-ahead price forecasts for one ticker, ARIMA and ARIMAX, compared with a naive baseline forecast and with each other.
+3. **Timeseries Analysis:** one-day-ahead price forecasts for one ticker from an ARIMA model and several ARIMAX models, compared with a naive baseline forecast and with each other.
 
 Both sections answer the same kind of question: **does the model do better than a simple baseline?** In Portfolio Optimization the baseline is a portfolio that holds every ticker in equal amounts. In Timeseries Analysis it is a forecast that tomorrow's close equals today's.
 
@@ -103,72 +103,66 @@ The collapsed **Portfolio optimization, random sampling, and back testing assump
 
 ## Timeseries Analysis
 
-This section compares two kinds of one-day-ahead price forecasts with a **naive forecast**, which predicts that each day's close equals the most recent close before it:
+This section compares one-day-ahead price forecasts with a **naive forecast**, which predicts that each day's close equals the most recent close before it:
 
 - **ARIMA** forecasts each ticker from its own past prices.
-- **ARIMAX** is the same kind of model with one or more outside series added as regressors, each taken from a day before the forecast (currently the previous trading day's return of a market index, named in the accordion by its data symbol followed by its full name, such as "I:SPX (Standard & Poor's 500 (indices))"). Comparing ARIMAX with ARIMA shows whether those extra inputs helped.
+- **ARIMAX** is the same kind of model with one outside series, its **exogenous variable**, added as a regressor, taken from a day or more before the forecast. There is one ARIMAX model per exogenous variable. Currently there are three: a stock market index, a volatility index, and a short-term Treasury yield. The dashboard names each by its data symbol followed by its full name, such as "I:SPX (Standard & Poor's 500 (indices))". Comparing an ARIMAX model with ARIMA shows whether its extra input helped.
 
 A model adds value only when its errors are smaller than the naive forecast's. For how the forecasts are made and compared, see the [Methods and Results](https://akey7.github.io/posts/aliciadata-finance/) document.
 
-### Choosing a ticker
+### Choosing a ticker and an ARIMAX model
 
-The **Ticker** dropdown selects which ticker the plot and the accuracy metrics show. It lists only the tickers in the selected date's results. As explained in "Why you cannot choose your own tickers", other tickers cannot be entered.
+The **Ticker** dropdown selects which ticker the plot, the accuracy table, and the forecast skill table show. It lists only the tickers in the selected date's results. As explained in "Why you cannot choose your own tickers", other tickers cannot be entered.
+
+The **ARIMAX model (exogenous variable)** dropdown below it selects which one ARIMAX model the plot and the accuracy table show, by its exogenous variable. The S&P 500 model is selected first. The forecast skill table always shows every model. Like the tickers, the models are set by the backend, and the dropdown lists only those in the selected date's results.
 
 ### Forecast accuracy
 
-![The top of Timeseries Analysis. On the left, the Ticker dropdown and the Forecast accuracy table comparing the ARIMA and naive forecasts. On the right, a diagram of the walk-forward fitting (each fit, labeled "250 days", is scored on the next day, and each one starts a day later than the one before). Below them, side by side, the gray ARIMA vs. naive panel (relative MAE and skill) and the gray ARIMAX vs. naive and ARIMA panel (relative MAE and skill against each, and the number of days scored)](images/dashboard-guide/08-forecast-accuracy.png)
+![The top of Timeseries Analysis. On the left, the Ticker and ARIMAX model (exogenous variable) dropdowns, then the Forecast accuracy table comparing the ARIMA, selected ARIMAX, and naive forecasts, with a line naming the ARIMAX model's exogenous variable. On the right, a diagram of the walk-forward fitting (each fit, labeled "250 days", is scored on the next day, and each one starts a day later than the one before). Below them, across the full width, the gray Forecast skill vs. naive panel: a table with one row for ARIMA and one for each ARIMAX model, giving its exogenous variable, most frequent (p, q), days with that order, and relative MAE against the naive forecast](images/dashboard-guide/08-forecast-accuracy.png)
 
-The diagram on the right shows how the forecasts are made. Each bar is one fit: the blue part is the previous trading year or so of closes the model is fitted on (the exact window for the selected date is in the accordion below the plot), and the orange part is the next day, the one it forecasts and is scored on. The window then moves forward one day for the next fit. ARIMA and ARIMAX are both fitted this way, on the same windows.
+The diagram on the right shows how the forecasts are made. Each bar is one fit: the blue part is the previous trading year or so of closes the model is fitted on (the exact window for the selected date is in the accordion below the plot), and the orange part is the next day, the one it forecasts and is scored on. The window then moves forward one day for the next fit. ARIMA and every ARIMAX model are fitted this way, on the same windows.
 
-The **Forecast accuracy** table scores the ARIMA and naive forecasts on the same recent trading days, side by side. The line above it gives the number of days and their dates. These are the same trading days as the back test in Portfolio Optimization, about a year ending on the selected date. Their lengths are set separately, though, so the back test's accordion checks and says whether the two cover the same days.
+The **Forecast accuracy** table scores the ARIMA, selected ARIMAX, and naive forecasts side by side. The line above it gives the number of days and their dates. These are the same trading days as the back test in Portfolio Optimization, about a year ending on the selected date. Their lengths are set separately, though, so the back test's accordion checks and says whether the two cover the same days. The line below the table names the ARIMAX model's exogenous variable. If that model was scored on fewer days than ARIMA (when its variable had missing values), the line says how many. The ARIMAX column is absent for dates without ARIMAX results.
 
 | Metric | Units | Better when |
 | --- | --- | --- |
 | **RMSE** | Dollars per share | Lower |
 | **MAE** | Dollars per share | Lower |
 | **MAPE** | Percent | Lower |
-| **Directional accuracy** (ARIMA only) | Percent of days | Higher |
+| **Directional accuracy** (ARIMA and ARIMAX only) | Percent of days | Higher |
 
-RMSE and MAE are in each ticker's own price units, so use them to compare ARIMA with the naive forecast for one ticker, not to compare tickers. MAPE is in percent, so it can be compared across tickers. The naive forecast predicts no change, so it has no directional accuracy.
+RMSE and MAE are in each ticker's own price units, so use them to compare the forecasts for one ticker, not to compare tickers. MAPE is in percent, so it can be compared across tickers. The naive forecast predicts no change, so it has no directional accuracy.
 
-Below the table and the diagram, two gray panels sit side by side.
+### Forecast skill
 
-The **ARIMA vs. naive** panel, on the left, sums up that comparison in two numbers and a sentence:
+The gray **Forecast skill vs. naive** panel, across the full width below the table and the diagram, compares every model for the selected ticker with the naive forecast: one row for ARIMA, then one for each ARIMAX model, whichever one the ARIMAX dropdown selects.
 
-| Metric | Better when |
+| Column | Meaning |
 | --- | --- |
-| **Relative MAE** | Below 1 (ARIMA's errors were smaller than the naive forecast's) |
-| **Skill** | Above 0 (ARIMA beat the naive forecast) |
+| **Model** | ARIMA, or ARIMAX |
+| **Exogenous variable** | The ARIMAX model's outside series; "none" for ARIMA |
+| **Most frequent (p, q)** | The model settings chosen most often. Each model is refit every day, so its settings can change from one day to the next |
+| **Days with that order** | The share of scored days on which those settings were chosen |
+| **Relative MAE (model ÷ naive)** | Better when below 1: the model's errors were smaller than the naive forecast's |
 
-The **ARIMAX vs. naive and ARIMA** panel, on the right, gives the same two numbers for ARIMAX twice:
-
-| Metric | Better when |
-| --- | --- |
-| **Relative MAE (ARIMAX ÷ naive)** | Below 1 (ARIMAX's errors were smaller than the naive forecast's) |
-| **Skill vs. naive** | Above 0 |
-| **Relative MAE (ARIMAX ÷ ARIMA)** | Below 1 (the added regressors made the forecast more accurate than ARIMA alone) |
-| **Skill vs. ARIMA** | Above 0 |
-
-Its last line gives the number of days ARIMAX was scored on. All three forecasts are compared on those days, which can be fewer than ARIMA's if a regressor's value was missing. The ARIMAX panel has no verdict sentence: values close to 1 (skill close to 0) are expected, and a difference of a few percent over one period does not show that either model is better. The accordion below the plot explains how to read it. If the selected date has no ARIMAX results, the ARIMA panel takes the full row.
-
-All of these numbers are scale-free, so they can also be compared across tickers.
+Every row of a ticker is scored on exactly the same days, so the rows can be compared with each other. Those days can be a few fewer than in the accuracy table, because only days on which every model has a forecast are kept. The text under the table gives their number. Relative MAE is scale-free, so it can also be compared across tickers. Expect values close to 1: a difference of a few percent between models over one period does not show that one model is better. Dates from before this table was published show a message in its place.
 
 ### Forecast plot
 
-![The full-width forecast plot for one ticker (GLD) over about a year: the actual close (blue), the ARIMA forecast (orange), the ARIMAX forecast (green), and the naive forecast (gray) at each market close. The three forecast lines lie almost on top of one another, a day behind the actual close](images/dashboard-guide/07-forecast-plot.png)
+![The full-width forecast plot for one ticker (ETHA) over about a year: the actual close (blue), the ARIMA forecast (orange), the forecast of the ARIMAX model on I:SPX (green), and the naive forecast (gray) at each market close. The three forecast lines lie almost on top of one another, a day behind the actual close](images/dashboard-guide/07-forecast-plot.png)
 
 The plot runs the full width of the page, below the metrics. It shows, for each trading day, four lines:
 
 - **Actual** (blue): the ticker's adjusted closing price.
 - **ARIMA forecast** (orange): the model's forecast of that close, made using only data from before that day.
-- **ARIMAX forecast** (green): the ARIMAX model's forecast of that close, also made using only data from before that day. It is shown for dates whose results include it.
+- **ARIMAX forecast** (green): the selected ARIMAX model's forecast of that close, also made using only data from before that day. The legend names its exogenous variable by its data symbol, as in "ETHA (ARIMAX forecast, I:SPX)". To see another ARIMAX model, choose it in the ARIMAX model dropdown. The line is shown for dates whose results include ARIMAX.
 - **Naive forecast** (gray): the most recent observed close before that day.
 
 Where the forecast lines stay closer to the actual line, the forecasts were more accurate. Expect the ARIMA and ARIMAX lines to lie very close together. Every day except the last has an actual close, so those forecasts can be checked. The **last point** is the forecast for the next trading day, which has not happened yet, so it has no actual close.
 
-Hover over an ARIMA or ARIMAX point to see the model behind that day's forecast. Both models are refit every day, so their settings can change from one day to the next. An ARIMAX point labeled "no ARMA terms" was made by the regressors and a constant alone.
+Hover over an ARIMA or ARIMAX point to see the model behind that day's forecast. Both models are refit every day, so their settings can change from one day to the next. An ARIMAX point labeled "no ARMA terms" was made by the exogenous variable and a constant alone.
 
-The collapsed **Reading the accuracy metrics, walk-forward ARIMA and ARIMAX, naive forecasting, and out-of-sample evaluation...** accordion below the plot gives the training and scoring windows for the selected date, names the ARIMAX regressors, and explains how to read the ARIMAX comparisons. For how the metrics are calculated, see the [Methods and Results](https://akey7.github.io/posts/aliciadata-finance/) document.
+The collapsed **Reading the accuracy metrics, walk-forward ARIMA and ARIMAX, naive forecasting, and out-of-sample evaluation...** accordion below the plot gives the training and scoring windows for the selected date, lists the ARIMAX models with how each one's exogenous variable is used (which value, and how many trading days before the forecast), and explains how to read the comparisons between models. For how the metrics are calculated, see the [Methods and Results](https://akey7.github.io/posts/aliciadata-finance/) document.
 
 ---
 
